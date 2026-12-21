@@ -1,13 +1,17 @@
-import time
+﻿import time
 import httpx
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.core.config import APP_NAME, DEFAULT_MODEL, MAX_GENERATION_TOKENS
 from app.core.logging import configure_logging, logger
 from app.schemas.chat import AskRequest, AskResponse
+from app.schemas.documents import DocumentSearchRequest
 from app.services.ollama_service import ollama_service
+from app.ingestion.service import document_ingestion_service
+from app.rag.search_service import document_search_service
+from app.ingestion.document_loader import DocumentLoadError, MAX_FILE_SIZE_BYTES
 
 configure_logging()
 
@@ -163,6 +167,62 @@ async def ask_question(request: AskRequest):
             status_code=502,
             detail=f"Ollama request failed: {str(exc)}"
         )
+
+
+@app.post("/documents/ingest")
+async def ingest_document(file: UploadFile = File(...)):
+    """Extract and chunk an uploaded PDF, TXT or Markdown document."""
+
+    try:
+        content = await file.read(MAX_FILE_SIZE_BYTES + 1)
+
+        if len(content) > MAX_FILE_SIZE_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail="Document exceeds the 5 MB upload limit."
+            )
+
+        result = document_ingestion_service.ingest(
+            filename=file.filename or "",
+            content=content
+        )
+
+        return {
+            "status": "processed",
+            **result
+        }
+
+    except DocumentLoadError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=str(exc)
+        ) from exc
+
+    finally:
+        await file.close()
+
+
+@app.post("/documents/search")
+async def search_documents(request: DocumentSearchRequest):
+    """Search ingested documents and return relevant text chunks."""
+    try:
+        results = document_search_service.search(
+            query=request.query,
+            top_k=request.top_k,
+        )
+
+        return {
+            "status": "success",
+            "query": request.query,
+            "result_count": len(results),
+            "results": results,
+        }
+
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=str(exc),
+        ) from exc
 
 @app.get("/metrics")
 async def get_metrics():
