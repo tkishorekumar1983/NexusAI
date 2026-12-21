@@ -1,0 +1,159 @@
+﻿import time
+import httpx
+
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+
+from app.core.config import APP_NAME, DEFAULT_MODEL, MAX_GENERATION_TOKENS
+from app.core.logging import configure_logging, logger
+from app.schemas.chat import AskRequest, AskResponse
+from app.services.ollama_service import ollama_service
+
+configure_logging()
+
+app = FastAPI(
+    title=APP_NAME,
+    description="Enterprise AI Knowledge and Agent Platform API",
+    version="1.0.0"
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:3000"],
+    allow_credentials=True,
+    allow_methods=["GET", "POST"],
+    allow_headers=["*"]
+)
+
+metrics = {
+    "total_requests": 0,
+    "successful_requests": 0,
+    "failed_requests": 0
+}
+
+@app.get("/")
+async def home():
+    return {
+        "service": APP_NAME,
+        "status": "running",
+        "version": "1.0.0"
+    }
+
+@app.get("/health")
+async def health():
+    return {
+        "status": "healthy",
+        "service": "enterprise-ai-backend"
+    }
+
+@app.get("/health/ollama")
+async def ollama_health():
+    try:
+        models = await ollama_service.list_models()
+
+        return {
+            "status": "connected",
+            "model_count": len(models),
+            "ollama_url": "configured"
+        }
+
+    except (httpx.HTTPError, ValueError) as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Ollama unavailable: {str(exc)}"
+        )
+
+@app.get("/models")
+async def get_models():
+    try:
+        models = await ollama_service.list_models()
+
+        return {
+            "count": len(models),
+            "default_model": DEFAULT_MODEL,
+            "models": [
+                {
+                    "name": item.get("name"),
+                    "size": item.get("size"),
+                    "modified_at": item.get("modified_at")
+                }
+                for item in models
+            ]
+        }
+
+    except (httpx.HTTPError, ValueError) as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Unable to retrieve models: {str(exc)}"
+        )
+
+@app.post("/ask", response_model=AskResponse)
+async def ask_question(request: AskRequest):
+
+    metrics["total_requests"] += 1
+
+    model = request.model or DEFAULT_MODEL
+    max_tokens = min(
+        request.max_tokens,
+        MAX_GENERATION_TOKENS
+    )
+
+    try:
+        available_models = await ollama_service.list_models()
+
+        installed = {
+            item.get("name")
+            for item in available_models
+        }
+
+        if model not in installed:
+            metrics["failed_requests"] += 1
+
+            raise HTTPException(
+                status_code=400,
+                detail=f"Model '{model}' is not installed in Ollama."
+            )
+
+        result = await ollama_service.generate(
+            question=request.question,
+            model=model,
+            max_tokens=max_tokens
+        )
+
+        metrics["successful_requests"] += 1
+
+        logger.info(
+            "Inference completed | model=%s | latency_ms=%s",
+            model,
+            result["latency_ms"]
+        )
+
+        return AskResponse(
+            model=result["model"],
+            question=request.question,
+            response=result["response"],
+            latency_ms=result["latency_ms"],
+            prompt_tokens=result["prompt_tokens"],
+            completion_tokens=result["completion_tokens"],
+            tokens_per_second=result["tokens_per_second"]
+        )
+
+    except HTTPException:
+        raise
+
+    except httpx.HTTPError as exc:
+        metrics["failed_requests"] += 1
+
+        logger.exception("Ollama inference failed")
+
+        raise HTTPException(
+            status_code=502,
+            detail=f"Ollama request failed: {str(exc)}"
+        )
+
+@app.get("/metrics")
+async def get_metrics():
+    return {
+        "application": APP_NAME,
+        **metrics
+    }

@@ -1,0 +1,17 @@
+﻿services:
+  ai-api:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: enterprise-ai-api
+    ports:
+      - "8000:8000"
+    environment:
+      APP_NAME: Enterprise AI Knowledge and Agent Platform
+      OLLAMA_BASE_URL: http://host.docker.internal:11434
+      DEFAULT_MODEL: llama3.2:3b
+      OLLAMA_TIMEOUT: "180"
+      MAX_GENERATION_TOKENS: "1024"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped
