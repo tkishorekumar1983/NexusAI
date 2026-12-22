@@ -161,31 +161,93 @@ class SQLiteUserStore:
 
         return [dict(row) for row in rows]
 
+
     def update_role(self, user_id: str, role: str) -> bool:
         if role not in {"admin", "user"}:
             raise ValueError("Role must be admin or user.")
 
         with self._connect() as connection:
-            cursor = connection.execute("""
+            # Serialize administrator changes to prevent race conditions.
+            connection.execute("BEGIN IMMEDIATE")
+
+            current_user = connection.execute("""
+                SELECT role, is_active
+                FROM users
+                WHERE user_id = ?
+            """, (user_id,)).fetchone()
+
+            if current_user is None:
+                return False
+
+            if (
+                current_user["role"] == "admin"
+                and current_user["is_active"]
+                and role != "admin"
+            ):
+                active_admins = connection.execute("""
+                    SELECT COUNT(*)
+                    FROM users
+                    WHERE role = 'admin'
+                      AND is_active = 1
+                """).fetchone()[0]
+
+                if active_admins <= 1:
+                    raise ValueError(
+                        "Cannot demote the last active administrator."
+                    )
+
+            connection.execute("""
                 UPDATE users
                 SET role = ?
                 WHERE user_id = ?
             """, (role, user_id))
 
-        return cursor.rowcount > 0
+        return True
+
+
 
     def set_active(self, user_id: str, is_active: bool) -> bool:
         if not isinstance(is_active, bool):
             raise ValueError("Account status must be boolean.")
 
         with self._connect() as connection:
-            cursor = connection.execute("""
+            # Serialize administrator changes to prevent race conditions.
+            connection.execute("BEGIN IMMEDIATE")
+
+            current_user = connection.execute("""
+                SELECT role, is_active
+                FROM users
+                WHERE user_id = ?
+            """, (user_id,)).fetchone()
+
+            if current_user is None:
+                return False
+
+            if (
+                current_user["role"] == "admin"
+                and current_user["is_active"]
+                and not is_active
+            ):
+                active_admins = connection.execute("""
+                    SELECT COUNT(*)
+                    FROM users
+                    WHERE role = 'admin'
+                      AND is_active = 1
+                """).fetchone()[0]
+
+                if active_admins <= 1:
+                    raise ValueError(
+                        "Cannot deactivate the last active administrator."
+                    )
+
+            connection.execute("""
                 UPDATE users
                 SET is_active = ?
                 WHERE user_id = ?
             """, (int(is_active), user_id))
 
-        return cursor.rowcount > 0
+        return True
+
 
 
 # Shared application user-store instance

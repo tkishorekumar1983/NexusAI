@@ -22,6 +22,14 @@ class UserCreateRequest(BaseModel):
     role: Literal["admin", "user"] = "user"
 
 
+class UserRoleUpdateRequest(BaseModel):
+    role: Literal["admin", "user"]
+
+
+class UserStatusUpdateRequest(BaseModel):
+    is_active: bool
+
+
 class UserResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 

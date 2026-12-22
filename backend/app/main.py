@@ -16,9 +16,23 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.auth import dependencies as auth_dependencies
 from app.auth.dependencies import get_current_user, require_admin
-from app.auth.security import verify_password, create_access_token
+from uuid import uuid4
 
-from app.schemas.auth import LoginRequest, TokenResponse, UserResponse
+from app.auth.security import (
+    verify_password,
+    create_access_token,
+    hash_password,
+)
+
+from app.schemas.auth import (
+    LoginRequest,
+    TokenResponse,
+    UserCreateRequest,
+    UserRoleUpdateRequest,
+    UserStatusUpdateRequest,
+    UserResponse,
+)
+
 from app.schemas.chat import AskRequest, AskResponse
 from app.schemas.documents import DocumentSearchRequest
 
@@ -65,7 +79,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:3000"],
     allow_credentials=True,
-    allow_methods=["GET", "POST", "DELETE"],
+    allow_methods=["GET", "POST", "PATCH", "DELETE"],
     allow_headers=["*"],
 )
 
@@ -132,6 +146,149 @@ async def get_me(
         created_at=user["created_at"],
     )
 
+# --------------------------------------------------
+# ADMIN USER MANAGEMENT
+# --------------------------------------------------
+
+@app.post(
+    "/admin/users",
+    response_model=UserResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def admin_create_user(
+    request: UserCreateRequest,
+    current_admin: dict = Depends(require_admin),
+):
+    """Create a user account. Administrator access required."""
+
+    password_hash = hash_password(request.password)
+
+    try:
+        user = auth_dependencies.sqlite_user_store.create_user(
+            user_id=str(uuid4()),
+            email=str(request.email),
+            password_hash=password_hash,
+            role=request.role,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+
+    return UserResponse(
+        user_id=user["user_id"],
+        email=user["email"],
+        role=user["role"],
+        is_active=bool(user["is_active"]),
+        created_at=user["created_at"],
+    )
+
+
+@app.get(
+    "/admin/users",
+    response_model=list[UserResponse],
+)
+async def admin_list_users(
+    limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    current_admin: dict = Depends(require_admin),
+):
+    """List user accounts. Administrator access required."""
+
+    users = auth_dependencies.sqlite_user_store.list_users(
+        limit=limit,
+        offset=offset,
+    )
+
+    return [
+        UserResponse(
+            user_id=user["user_id"],
+            email=user["email"],
+            role=user["role"],
+            is_active=bool(user["is_active"]),
+            created_at=user["created_at"],
+        )
+        for user in users
+    ]
+
+
+@app.patch(
+    "/admin/users/{user_id}/role",
+    response_model=UserResponse,
+)
+async def admin_update_user_role(
+    user_id: str,
+    request: UserRoleUpdateRequest,
+    current_admin: dict = Depends(require_admin),
+):
+    """Change a user's role. Administrator access required."""
+
+    try:
+        updated = auth_dependencies.sqlite_user_store.update_role(
+            user_id=user_id,
+            role=request.role,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+
+    if not updated:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="User account not found.",
+        )
+
+    user = auth_dependencies.sqlite_user_store.get_user_by_id(user_id)
+
+    return UserResponse(
+        user_id=user["user_id"],
+        email=user["email"],
+        role=user["role"],
+        is_active=bool(user["is_active"]),
+        created_at=user["created_at"],
+    )
+
+
+@app.patch(
+    "/admin/users/{user_id}/status",
+    response_model=UserResponse,
+)
+async def admin_update_user_status(
+    user_id: str,
+    request: UserStatusUpdateRequest,
+    current_admin: dict = Depends(require_admin),
+):
+    """Activate or deactivate a user account."""
+
+    try:
+        updated = auth_dependencies.sqlite_user_store.set_active(
+            user_id=user_id,
+            is_active=request.is_active,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+
+    if not updated:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="User account not found.",
+        )
+
+    user = auth_dependencies.sqlite_user_store.get_user_by_id(user_id)
+
+    return UserResponse(
+        user_id=user["user_id"],
+        email=user["email"],
+        role=user["role"],
+        is_active=bool(user["is_active"]),
+        created_at=user["created_at"],
+    )
 
 # --------------------------------------------------
 # METRICS
