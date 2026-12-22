@@ -5,3 +5,10 @@
 venv/
 .venv/
 *.log
+
+# Persistent application storage
+backend/storage/*.db
+backend/storage/*.sqlite
+backend/storage/*.sqlite3
+backend/storage/uploads/*
+!backend/storage/uploads/.gitkeep

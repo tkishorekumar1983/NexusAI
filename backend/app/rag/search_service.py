@@ -1,15 +1,18 @@
 ﻿from typing import Any
 
-from app.rag.document_store import DocumentStore, document_store
+from app.rag.sqlite_document_store import (
+    SQLiteDocumentStore,
+    sqlite_document_store,
+)
 from app.rag.retriever import DocumentRetriever, document_retriever
 
 
 class DocumentSearchService:
-    """Search all chunks currently available in the document store."""
+    """Search persisted document chunks from SQLite."""
 
     def __init__(
         self,
-        store: DocumentStore = document_store,
+        store: SQLiteDocumentStore = sqlite_document_store,
         retriever: DocumentRetriever = document_retriever,
     ):
         self.store = store

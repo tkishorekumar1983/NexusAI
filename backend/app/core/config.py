@@ -1,4 +1,4 @@
-import os
+﻿import os
 from pathlib import Path
 from dotenv import load_dotenv
 
@@ -26,4 +26,11 @@ OLLAMA_TIMEOUT = float(
 
 MAX_GENERATION_TOKENS = int(
     os.getenv("MAX_GENERATION_TOKENS", "1024")
+)
+
+DATABASE_PATH = Path(
+    os.getenv(
+        "DATABASE_PATH",
+        str(PROJECT_ROOT / "backend" / "storage" / "enterprise_ai.db")
+    )
 )

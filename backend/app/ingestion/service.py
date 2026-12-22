@@ -3,7 +3,10 @@ from typing import Any
 
 from app.ingestion.document_loader import DocumentLoader, document_loader
 from app.rag.chunker import DocumentChunker, document_chunker
-from app.rag.document_store import DocumentStore, document_store
+from app.rag.sqlite_document_store import (
+    SQLiteDocumentStore,
+    sqlite_document_store,
+)
 
 
 class DocumentIngestionService:
@@ -11,7 +14,7 @@ class DocumentIngestionService:
         self,
         loader: DocumentLoader = document_loader,
         chunker: DocumentChunker = document_chunker,
-        store: DocumentStore = document_store,
+        store: SQLiteDocumentStore = sqlite_document_store,
     ):
         self.loader = loader
         self.chunker = chunker
