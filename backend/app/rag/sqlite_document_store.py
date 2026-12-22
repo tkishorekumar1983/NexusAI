@@ -164,6 +164,65 @@ class SQLiteDocumentStore:
             "chunks": [dict(chunk) for chunk in chunks],
         }
 
+    def list_documents(
+        self,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        """Return document metadata without loading document chunks."""
+        if not 1 <= limit <= 100:
+            raise ValueError("Limit must be between 1 and 100.")
+
+        if offset < 0:
+            raise ValueError("Offset cannot be negative.")
+
+        with self._connect() as connection:
+            rows = connection.execute("""
+                SELECT
+                    document_hash,
+                    filename,
+                    file_type,
+                    char_count,
+                    page_count,
+                    chunk_count
+                FROM documents
+                ORDER BY filename COLLATE NOCASE, document_hash
+                LIMIT ? OFFSET ?
+            """, (limit, offset)).fetchall()
+
+        return [dict(row) for row in rows]
+
+    def delete_document(
+        self,
+        document_hash: str,
+    ) -> dict[str, Any] | None:
+        """Delete a document and its chunks in one transaction."""
+        if not document_hash:
+            raise ValueError("Document hash is required.")
+
+        with self._connect() as connection:
+            document = connection.execute("""
+                SELECT
+                    document_hash,
+                    filename,
+                    file_type,
+                    char_count,
+                    page_count,
+                    chunk_count
+                FROM documents
+                WHERE document_hash = ?
+            """, (document_hash,)).fetchone()
+
+            if document is None:
+                return None
+
+            connection.execute(
+                "DELETE FROM documents WHERE document_hash = ?",
+                (document_hash,),
+            )
+
+        return dict(document)
+
     def clear(self) -> None:
         with self._connect() as connection:
             connection.execute("DELETE FROM document_chunks")
