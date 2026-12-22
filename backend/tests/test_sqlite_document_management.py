@@ -95,3 +95,17 @@ def test_delete_document_preserves_other_documents(tmp_path):
     assert len(remaining) == 1
     assert remaining[0]["document_hash"] == "document-hash-002"
     assert len(store.get_all_chunks()) == 1
+
+def test_count_documents_returns_total(tmp_path):
+    store = SQLiteDocumentStore(tmp_path / "documents.db")
+
+    assert store.count_documents() == 0
+
+    add_sample(store, "document-hash-001", "first.txt")
+    add_sample(store, "document-hash-002", "second.txt")
+
+    assert store.count_documents() == 2
+
+    store.delete_document("document-hash-001")
+
+    assert store.count_documents() == 1

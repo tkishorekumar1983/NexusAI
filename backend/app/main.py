@@ -1,7 +1,9 @@
-﻿import time
+import time
 import httpx
 
-from fastapi import FastAPI, HTTPException, UploadFile, File
+from fastapi import FastAPI, HTTPException, UploadFile, File, Query
+from fastapi.responses import FileResponse
+import re
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.core.config import APP_NAME, DEFAULT_MODEL, MAX_GENERATION_TOKENS
@@ -25,7 +27,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:3000"],
     allow_credentials=True,
-    allow_methods=["GET", "POST"],
+    allow_methods=["GET", "POST", "DELETE"],
     allow_headers=["*"]
 )
 
@@ -167,6 +169,131 @@ async def ask_question(request: AskRequest):
             status_code=502,
             detail=f"Ollama request failed: {str(exc)}"
         )
+
+
+def validate_document_hash(document_hash: str) -> str:
+    """Validate a SHA-256 document identifier."""
+    if not re.fullmatch(r"[a-fA-F0-9]{64}", document_hash or ""):
+        raise HTTPException(status_code=400, detail="Invalid document hash.")
+    return document_hash.lower()
+
+
+@app.get("/documents")
+async def list_documents(
+    limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+):
+    """List document metadata with pagination."""
+    return {
+        "status": "success",
+        "total": document_ingestion_service.store.count_documents(),
+        "limit": limit,
+        "offset": offset,
+        "documents": document_ingestion_service.store.list_documents(
+            limit=limit,
+            offset=offset,
+        ),
+    }
+
+
+@app.get("/documents/{document_hash}")
+async def get_document(document_hash: str):
+    """Return a document and its extracted chunks."""
+    safe_hash = validate_document_hash(document_hash)
+    result = document_ingestion_service.store.get_document(safe_hash)
+
+    if result is None:
+        raise HTTPException(status_code=404, detail="Document not found.")
+
+    return {
+        "document": result["metadata"],
+        "chunks": result["chunks"],
+    }
+
+
+@app.get("/documents/{document_hash}/download")
+async def download_document(document_hash: str):
+    """Download the securely stored original document."""
+    safe_hash = validate_document_hash(document_hash)
+    result = document_ingestion_service.store.get_document(safe_hash)
+
+    if result is None:
+        raise HTTPException(status_code=404, detail="Document not found.")
+
+    file_store = document_ingestion_service.file_store
+    if file_store is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Original document storage is unavailable.",
+        )
+
+    metadata = result["metadata"]
+
+    try:
+        file_path = file_store.get_path(
+            safe_hash,
+            metadata["file_type"],
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    if file_path is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Original document file not found.",
+        )
+
+    return FileResponse(
+        path=file_path,
+        filename=metadata["filename"],
+        media_type="application/octet-stream",
+    )
+
+
+@app.delete("/documents/{document_hash}")
+async def delete_document(document_hash: str):
+    """Delete a document record, its chunks, and its original file."""
+    safe_hash = validate_document_hash(document_hash)
+
+    # Read metadata before deleting the database record.
+    existing = document_ingestion_service.store.get_document(safe_hash)
+    if existing is None:
+        raise HTTPException(status_code=404, detail="Document not found.")
+
+    metadata = existing["metadata"]
+
+    # Delete the database record first. Its chunks are removed by cascade.
+    deleted = document_ingestion_service.store.delete_document(safe_hash)
+    if deleted is None:
+        raise HTTPException(status_code=404, detail="Document not found.")
+
+    file_store = document_ingestion_service.file_store
+    file_deleted = False
+
+    if file_store is not None:
+        try:
+            file_deleted = file_store.delete(
+                safe_hash,
+                metadata["file_type"],
+            )
+        except OSError:
+            logger.exception(
+                "Document database record deleted, but original file removal failed | hash=%s",
+                safe_hash,
+            )
+            raise HTTPException(
+                status_code=500,
+                detail=(
+                    "Document metadata was deleted, but original file cleanup failed. "
+                    "The stored file may require manual cleanup."
+                ),
+            )
+
+    return {
+        "status": "deleted",
+        "document_hash": safe_hash,
+        "original_file_deleted": file_deleted,
+    }
 
 
 @app.post("/documents/ingest")

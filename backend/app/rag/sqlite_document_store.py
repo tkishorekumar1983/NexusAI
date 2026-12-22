@@ -164,6 +164,15 @@ class SQLiteDocumentStore:
             "chunks": [dict(chunk) for chunk in chunks],
         }
 
+    def count_documents(self) -> int:
+        """Return the total number of stored documents."""
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT COUNT(*) AS total FROM documents"
+            ).fetchone()
+
+        return int(row["total"])
+
     def list_documents(
         self,
         limit: int = 50,
