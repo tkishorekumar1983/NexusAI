@@ -34,3 +34,10 @@ DATABASE_PATH = Path(
         str(PROJECT_ROOT / "backend" / "storage" / "enterprise_ai.db")
     )
 )
+
+UPLOADS_DIR = Path(
+    os.getenv(
+        "UPLOADS_DIR",
+        str(PROJECT_ROOT / "backend" / "storage" / "uploads")
+    )
+)

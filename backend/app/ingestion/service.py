@@ -1,8 +1,10 @@
 ﻿import hashlib
 from typing import Any
 
+from app.core.config import UPLOADS_DIR
 from app.ingestion.document_loader import DocumentLoader, document_loader
 from app.rag.chunker import DocumentChunker, document_chunker
+from app.rag.document_file_store import DocumentFileStore
 from app.rag.sqlite_document_store import (
     SQLiteDocumentStore,
     sqlite_document_store,
@@ -14,11 +16,13 @@ class DocumentIngestionService:
         self,
         loader: DocumentLoader = document_loader,
         chunker: DocumentChunker = document_chunker,
-        store: SQLiteDocumentStore = sqlite_document_store,
+        store: Any = sqlite_document_store,
+        file_store: DocumentFileStore | None = None,
     ):
         self.loader = loader
         self.chunker = chunker
         self.store = store
+        self.file_store = file_store
 
     def ingest(self, filename: str, content: bytes) -> dict[str, Any]:
         document = self.loader.load(filename, content)
@@ -34,16 +38,47 @@ class DocumentIngestionService:
             "document_hash": document_hash,
         }
 
-        self.store.add_document(
-            document_hash=document_hash,
-            metadata=metadata,
-            chunks=chunks,
-        )
+        stored_file = None
 
-        return {
+        if self.file_store is not None:
+            stored_file = self.file_store.save(
+                filename=document["filename"],
+                content=content,
+                document_hash=document_hash,
+            )
+
+        try:
+            self.store.add_document(
+                document_hash=document_hash,
+                metadata=metadata,
+                chunks=chunks,
+            )
+        except Exception:
+            # Roll back only a file created by this ingestion attempt.
+            if (
+                stored_file is not None
+                and not stored_file["duplicate"]
+            ):
+                self.file_store.delete(
+                    document_hash,
+                    document["file_type"],
+                )
+            raise
+
+        result = {
             "document": metadata,
             "chunks": chunks,
         }
 
+        if stored_file is not None:
+            result["original_file"] = {
+                "stored_filename": stored_file["stored_filename"],
+                "duplicate": stored_file["duplicate"],
+            }
 
-document_ingestion_service = DocumentIngestionService()
+        return result
+
+
+document_ingestion_service = DocumentIngestionService(
+    file_store=DocumentFileStore(UPLOADS_DIR)
+)
