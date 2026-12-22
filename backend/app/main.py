@@ -250,19 +250,30 @@ async def download_document(document_hash: str):
     )
 
 
+
 @app.delete("/documents/{document_hash}")
-async def delete_document(document_hash: str):
-    """Delete a document record, its chunks, and its original file."""
+async def delete_document(
+    document_hash: str,
+    confirm: bool = Query(default=False),
+):
+    """Delete a document only after explicit confirmation."""
     safe_hash = validate_document_hash(document_hash)
 
-    # Read metadata before deleting the database record.
+    if not confirm:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "Deletion requires explicit confirmation. "
+                "Repeat the request with confirm=true to proceed."
+            ),
+        )
+
     existing = document_ingestion_service.store.get_document(safe_hash)
     if existing is None:
         raise HTTPException(status_code=404, detail="Document not found.")
 
     metadata = existing["metadata"]
 
-    # Delete the database record first. Its chunks are removed by cascade.
     deleted = document_ingestion_service.store.delete_document(safe_hash)
     if deleted is None:
         raise HTTPException(status_code=404, detail="Document not found.")

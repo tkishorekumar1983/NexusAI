@@ -112,10 +112,23 @@ def test_download_returns_404_when_original_file_is_missing(
     assert response.status_code == 404
 
 
-def test_delete_removes_document_chunks_and_original_file():
+
+def test_delete_requires_explicit_confirmation():
     document_hash, _ = ingest_sample()
 
     response = client.delete(f"/documents/{document_hash}")
+
+    assert response.status_code == 409
+    assert client.get(f"/documents/{document_hash}").status_code == 200
+    assert client.get(f"/documents/{document_hash}/download").status_code == 200
+
+
+def test_confirmed_delete_removes_document_chunks_and_original_file():
+    document_hash, _ = ingest_sample()
+
+    response = client.delete(
+        f"/documents/{document_hash}?confirm=true"
+    )
 
     assert response.status_code == 200
     assert response.json()["status"] == "deleted"
@@ -125,12 +138,14 @@ def test_delete_removes_document_chunks_and_original_file():
 
 
 def test_delete_returns_404_for_missing_document():
-    response = client.delete(f"/documents/{'b' * 64}")
+    response = client.delete(
+        f"/documents/{'b' * 64}?confirm=true"
+    )
 
     assert response.status_code == 404
 
 
 def test_delete_rejects_invalid_hash():
-    response = client.delete("/documents/invalid-hash")
+    response = client.delete("/documents/invalid-hash?confirm=true")
 
     assert response.status_code == 400
