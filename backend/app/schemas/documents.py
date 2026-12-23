@@ -1,4 +1,4 @@
-﻿from pydantic import BaseModel, Field
+﻿from pydantic import BaseModel, Field, EmailStr
 
 class DocumentSearchRequest(BaseModel):
     query: str = Field(
@@ -14,3 +14,8 @@ class DocumentSearchRequest(BaseModel):
         le=20,
         description="Maximum number of matching chunks",
     )
+
+class DocumentShareRequest(BaseModel):
+    """Request to share a document with an existing user."""
+
+    email: EmailStr

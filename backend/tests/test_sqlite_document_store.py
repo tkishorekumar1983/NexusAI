@@ -55,7 +55,8 @@ def test_missing_document_returns_none(tmp_path):
     assert store.get_document("missing-document") is None
 
 
-def test_duplicate_document_replaces_existing_chunks(tmp_path):
+
+def test_duplicate_document_preserves_existing_chunks(tmp_path):
     store = SQLiteDocumentStore(tmp_path / "duplicate.db")
 
     metadata = {
@@ -85,10 +86,66 @@ def test_duplicate_document_replaces_existing_chunks(tmp_path):
     }
 
     store.add_document("duplicate", metadata, [first_chunk])
-    store.add_document("duplicate", metadata, [second_chunk])
+    result = store.add_document("duplicate", metadata, [second_chunk])
 
     document = store.get_document("duplicate")
 
     assert document is not None
+    assert result["duplicate"] is True
     assert len(document["chunks"]) == 1
-    assert document["chunks"][0]["text"] == "Updated text"
+    assert document["chunks"][0]["text"] == "Original text"
+
+
+def test_duplicate_upload_preserves_existing_access_grants(tmp_path):
+    store = SQLiteDocumentStore(tmp_path / "duplicate_access.db")
+
+    metadata = {
+        "filename": "sample.txt",
+        "file_type": "txt",
+        "char_count": 13,
+        "page_count": None,
+        "chunk_count": 1,
+    }
+
+    chunk = {
+        "chunk_id": "duplicate_access_0",
+        "filename": "sample.txt",
+        "chunk_index": 0,
+        "text": "Enterprise AI",
+        "start_char": 0,
+        "end_char": 13,
+    }
+
+    store.add_document(
+        "duplicate-access",
+        metadata,
+        [chunk],
+        owner_id="user-a",
+    )
+
+    store.add_document(
+        "duplicate-access",
+        metadata,
+        [chunk],
+        owner_id="user-b",
+    )
+
+    assert store.can_access_document(
+        "duplicate-access", "user-a"
+    )
+
+    assert not store.can_access_document(
+        "duplicate-access", "user-b"
+    )
+
+    assert store.get_document_permission(
+        "duplicate-access", "user-a"
+    ) == "owner"
+
+    assert store.get_document_permission(
+        "duplicate-access", "user-b"
+    ) is None
+
+    assert store.get_document("duplicate-access")["chunks"][0]["text"] == (
+        "Enterprise AI"
+    )

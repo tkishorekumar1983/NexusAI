@@ -25,6 +25,7 @@ def test_search_api_returns_relevant_document():
     document_ingestion_service.ingest(
         "ai-guide.txt",
         b"Enterprise AI knowledge management and document retrieval.",
+        owner_id="test-user-001",
     )
 
     response = client.post(

@@ -1,4 +1,5 @@
-﻿import hashlib
+
+import hashlib
 from typing import Any
 
 from app.core.config import UPLOADS_DIR
@@ -24,7 +25,13 @@ class DocumentIngestionService:
         self.store = store
         self.file_store = file_store
 
-    def ingest(self, filename: str, content: bytes) -> dict[str, Any]:
+
+    def ingest(
+        self,
+        filename: str,
+        content: bytes,
+        owner_id: str | None = None,
+    ) -> dict[str, Any]:
         document = self.loader.load(filename, content)
         chunks = self.chunker.chunk(document)
         document_hash = hashlib.sha256(content).hexdigest()
@@ -48,13 +55,21 @@ class DocumentIngestionService:
             )
 
         try:
-            self.store.add_document(
-                document_hash=document_hash,
-                metadata=metadata,
-                chunks=chunks,
-            )
+            if owner_id is None:
+                self.store.add_document(
+                    document_hash=document_hash,
+                    metadata=metadata,
+                    chunks=chunks,
+                )
+            else:
+                self.store.add_document(
+                    document_hash=document_hash,
+                    metadata=metadata,
+                    chunks=chunks,
+                    owner_id=owner_id,
+                )
+
         except Exception:
-            # Roll back only a file created by this ingestion attempt.
             if (
                 stored_file is not None
                 and not stored_file["duplicate"]
@@ -77,6 +92,7 @@ class DocumentIngestionService:
             }
 
         return result
+
 
 
 document_ingestion_service = DocumentIngestionService(

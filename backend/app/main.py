@@ -34,7 +34,10 @@ from app.schemas.auth import (
 )
 
 from app.schemas.chat import AskRequest, AskResponse
-from app.schemas.documents import DocumentSearchRequest
+from app.schemas.documents import (
+    DocumentSearchRequest,
+    DocumentShareRequest,
+)
 
 from app.core.config import (
     APP_NAME,
@@ -469,9 +472,41 @@ def validate_document_hash(document_hash: str) -> str:
     return document_hash.lower()
 
 
+
 # --------------------------------------------------
 # AUTHENTICATED DOCUMENT MANAGEMENT
 # --------------------------------------------------
+
+def require_document_manager(
+    document_hash: str,
+    current_user: dict,
+):
+    """Allow only document owners and administrators to manage sharing."""
+
+    store = document_ingestion_service.store
+
+    document = store.get_document(document_hash)
+
+    if document is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Document not found.",
+        )
+
+    is_admin = current_user["role"] == "admin"
+
+    permission = store.get_document_permission(
+        document_hash=document_hash,
+        user_id=current_user["user_id"],
+    )
+
+    if not is_admin and permission != "owner":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only the document owner or an administrator can manage sharing.",
+        )
+
+    return store
 
 @app.get("/documents")
 async def list_documents(
@@ -479,17 +514,179 @@ async def list_documents(
     offset: int = Query(default=0, ge=0),
     current_user: dict = Depends(get_current_user),
 ):
-    """List document metadata with pagination."""
+    """List only documents accessible to the authenticated user."""
+
+    store = document_ingestion_service.store
+    user_id = current_user["user_id"]
+    is_admin = current_user["role"] == "admin"
 
     return {
         "status": "success",
-        "total": document_ingestion_service.store.count_documents(),
+        "total": store.count_documents_for_user(
+            user_id=user_id,
+            is_admin=is_admin,
+        ),
         "limit": limit,
         "offset": offset,
-        "documents": document_ingestion_service.store.list_documents(
+        "documents": store.list_documents_for_user(
+            user_id=user_id,
+            is_admin=is_admin,
             limit=limit,
             offset=offset,
         ),
+    }
+
+@app.post("/documents/{document_hash}/share")
+async def share_document(
+    document_hash: str,
+    request: DocumentShareRequest,
+    current_user: dict = Depends(get_current_user),
+):
+    """Share a document with an existing active user."""
+
+    safe_hash = validate_document_hash(document_hash)
+
+    store = require_document_manager(
+        safe_hash,
+        current_user,
+    )
+
+    target_user = auth_dependencies.sqlite_user_store.get_user_by_email(
+        str(request.email)
+    )
+
+    if target_user is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Target user account not found.",
+        )
+
+    if not target_user["is_active"]:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Cannot share a document with an inactive account.",
+        )
+
+    target_user_id = target_user["user_id"]
+
+    existing_permission = store.get_document_permission(
+        document_hash=safe_hash,
+        user_id=target_user_id,
+    )
+
+    if existing_permission == "owner":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This user already owns the document.",
+        )
+
+    if existing_permission == "read":
+        return {
+            "status": "already_shared",
+            "document_hash": safe_hash,
+            "email": target_user["email"],
+            "permission": "read",
+        }
+
+    store.grant_document_access(
+        document_hash=safe_hash,
+        user_id=target_user_id,
+        permission="read",
+    )
+
+    return {
+        "status": "shared",
+        "document_hash": safe_hash,
+        "email": target_user["email"],
+        "permission": "read",
+    }
+
+
+@app.get("/documents/{document_hash}/sharing")
+async def get_document_sharing(
+    document_hash: str,
+    current_user: dict = Depends(get_current_user),
+):
+    """List document access grants for its owner or an administrator."""
+
+    safe_hash = validate_document_hash(document_hash)
+
+    store = require_document_manager(
+        safe_hash,
+        current_user,
+    )
+
+    grants = store.list_document_access(safe_hash)
+
+    sharing = []
+
+    for grant in grants:
+        user = auth_dependencies.sqlite_user_store.get_user_by_id(
+            grant["user_id"]
+        )
+
+        sharing.append({
+            "user_id": grant["user_id"],
+            "email": user["email"] if user else None,
+            "permission": grant["permission"],
+            "is_active": bool(user["is_active"]) if user else False,
+            "granted_at": grant["granted_at"],
+        })
+
+    return {
+        "document_hash": safe_hash,
+        "sharing": sharing,
+        "total": len(sharing),
+    }
+
+
+@app.delete("/documents/{document_hash}/share/{user_id}")
+async def revoke_document_sharing(
+    document_hash: str,
+    user_id: str,
+    current_user: dict = Depends(get_current_user),
+):
+    """Revoke a user's read access without affecting ownership."""
+
+    safe_hash = validate_document_hash(document_hash)
+
+    store = require_document_manager(
+        safe_hash,
+        current_user,
+    )
+
+    permission = store.get_document_permission(
+        document_hash=safe_hash,
+        user_id=user_id,
+    )
+
+    if permission is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Document access grant not found.",
+        )
+
+    if permission == "owner":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Document ownership cannot be revoked.",
+        )
+
+    revoked = store.revoke_document_access(
+        document_hash=safe_hash,
+        user_id=user_id,
+    )
+
+    if not revoked:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Document access grant not found.",
+        )
+
+    return {
+        "status": "revoked",
+        "document_hash": safe_hash,
+        "user_id": user_id,
     }
 
 
@@ -498,11 +695,15 @@ async def get_document(
     document_hash: str,
     current_user: dict = Depends(get_current_user),
 ):
-    """Return a document and its extracted chunks."""
+    """Return a document only when the user has access."""
 
     safe_hash = validate_document_hash(document_hash)
 
-    result = document_ingestion_service.store.get_document(safe_hash)
+    result = document_ingestion_service.store.get_document_for_user(
+        document_hash=safe_hash,
+        user_id=current_user["user_id"],
+        is_admin=current_user["role"] == "admin",
+    )
 
     if result is None:
         raise HTTPException(
@@ -521,11 +722,15 @@ async def download_document(
     document_hash: str,
     current_user: dict = Depends(get_current_user),
 ):
-    """Download the securely stored original document."""
+    """Download the original document after checking access."""
 
     safe_hash = validate_document_hash(document_hash)
 
-    result = document_ingestion_service.store.get_document(safe_hash)
+    result = document_ingestion_service.store.get_document_for_user(
+        document_hash=safe_hash,
+        user_id=current_user["user_id"],
+        is_admin=current_user["role"] == "admin",
+    )
 
     if result is None:
         raise HTTPException(
@@ -548,7 +753,6 @@ async def download_document(
             safe_hash,
             metadata["file_type"],
         )
-
     except ValueError as exc:
         raise HTTPException(
             status_code=400,
@@ -614,7 +818,6 @@ async def delete_document(
                 safe_hash,
                 metadata["file_type"],
             )
-
         except OSError:
             logger.exception(
                 "Document database record deleted, but original file removal failed | hash=%s",
@@ -641,7 +844,7 @@ async def ingest_document(
     file: UploadFile = File(...),
     current_user: dict = Depends(get_current_user),
 ):
-    """Extract and chunk an uploaded PDF, TXT or Markdown document."""
+    """Ingest a document and assign ownership to its uploader."""
 
     try:
         content = await file.read(MAX_FILE_SIZE_BYTES + 1)
@@ -655,6 +858,7 @@ async def ingest_document(
         result = document_ingestion_service.ingest(
             filename=file.filename or "",
             content=content,
+            owner_id=current_user["user_id"],
         )
 
         return {
@@ -677,12 +881,14 @@ async def search_documents(
     request: DocumentSearchRequest,
     current_user: dict = Depends(get_current_user),
 ):
-    """Search ingested documents and return relevant text chunks."""
+    """Search only documents accessible to the authenticated user."""
 
     try:
         results = document_search_service.search(
             query=request.query,
             top_k=request.top_k,
+            user_id=current_user["user_id"],
+            is_admin=current_user["role"] == "admin",
         )
 
         return {
