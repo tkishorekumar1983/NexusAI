@@ -1,3 +1,4 @@
+import hashlib
 from contextlib import asynccontextmanager
 import re
 import httpx
@@ -508,6 +509,51 @@ def require_document_manager(
 
     return store
 
+@app.get("/documents/{document_hash}/audit")
+async def get_document_audit_history(
+    document_hash: str,
+    limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    current_user: dict = Depends(get_current_user),
+):
+    """
+    Return document audit history.
+
+    Existing documents: owner or administrator.
+    Deleted documents: administrator only.
+    """
+
+    safe_hash = validate_document_hash(document_hash)
+
+    store = document_ingestion_service.store
+    document = store.get_document(safe_hash)
+
+    if document is not None:
+        store = require_document_manager(
+            safe_hash,
+            current_user,
+        )
+    elif current_user["role"] != "admin":
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Document not found.",
+        )
+
+    events = store.list_audit_events(
+        document_hash=safe_hash,
+        limit=limit,
+        offset=offset,
+    )
+
+    return {
+        "status": "success",
+        "document_hash": safe_hash,
+        "total_returned": len(events),
+        "limit": limit,
+        "offset": offset,
+        "events": events,
+    }
+
 @app.get("/documents")
 async def list_documents(
     limit: int = Query(default=50, ge=1, le=100),
@@ -546,10 +592,7 @@ async def share_document(
 
     safe_hash = validate_document_hash(document_hash)
 
-    store = require_document_manager(
-        safe_hash,
-        current_user,
-    )
+    store = require_document_manager(safe_hash, current_user)
 
     target_user = auth_dependencies.sqlite_user_store.get_user_by_email(
         str(request.email)
@@ -594,13 +637,22 @@ async def share_document(
         permission="read",
     )
 
+    store.record_audit_event(
+        document_hash=safe_hash,
+        actor_user_id=current_user["user_id"],
+        action="document.shared",
+        details={
+            "recipient_user_id": target_user_id,
+            "permission": "read",
+        },
+    )
+
     return {
         "status": "shared",
         "document_hash": safe_hash,
         "email": target_user["email"],
         "permission": "read",
     }
-
 
 @app.get("/documents/{document_hash}/sharing")
 async def get_document_sharing(
@@ -650,10 +702,7 @@ async def revoke_document_sharing(
 
     safe_hash = validate_document_hash(document_hash)
 
-    store = require_document_manager(
-        safe_hash,
-        current_user,
-    )
+    store = require_document_manager(safe_hash, current_user)
 
     permission = store.get_document_permission(
         document_hash=safe_hash,
@@ -683,12 +732,21 @@ async def revoke_document_sharing(
             detail="Document access grant not found.",
         )
 
+    store.record_audit_event(
+        document_hash=safe_hash,
+        actor_user_id=current_user["user_id"],
+        action="document.access_revoked",
+        details={
+            "recipient_user_id": user_id,
+            "permission": "read",
+        },
+    )
+
     return {
         "status": "revoked",
         "document_hash": safe_hash,
         "user_id": user_id,
     }
-
 
 @app.get("/documents/{document_hash}")
 async def get_document(
@@ -726,7 +784,9 @@ async def download_document(
 
     safe_hash = validate_document_hash(document_hash)
 
-    result = document_ingestion_service.store.get_document_for_user(
+    store = document_ingestion_service.store
+
+    result = store.get_document_for_user(
         document_hash=safe_hash,
         user_id=current_user["user_id"],
         is_admin=current_user["role"] == "admin",
@@ -765,12 +825,21 @@ async def download_document(
             detail="Original document file not found.",
         )
 
+    store.record_audit_event(
+        document_hash=safe_hash,
+        actor_user_id=current_user["user_id"],
+        action="document.downloaded",
+        details={
+            "filename": metadata["filename"],
+            "file_type": metadata["file_type"],
+        },
+    )
+
     return FileResponse(
         path=file_path,
         filename=metadata["filename"],
         media_type="application/octet-stream",
     )
-
 
 @app.delete("/documents/{document_hash}")
 async def delete_document(
@@ -778,7 +847,7 @@ async def delete_document(
     confirm: bool = Query(default=False),
     current_user: dict = Depends(require_admin),
 ):
-    """Delete a document after admin authorization and confirmation."""
+    """Delete a document and preserve its audit history."""
 
     safe_hash = validate_document_hash(document_hash)
 
@@ -791,7 +860,8 @@ async def delete_document(
             ),
         )
 
-    existing = document_ingestion_service.store.get_document(safe_hash)
+    store = document_ingestion_service.store
+    existing = store.get_document(safe_hash)
 
     if existing is None:
         raise HTTPException(
@@ -801,13 +871,27 @@ async def delete_document(
 
     metadata = existing["metadata"]
 
-    deleted = document_ingestion_service.store.delete_document(safe_hash)
+    deleted = store.delete_document(safe_hash)
 
     if deleted is None:
         raise HTTPException(
             status_code=404,
             detail="Document not found.",
         )
+
+    # Audit table has no foreign key to documents.
+    # This record therefore survives document deletion.
+    store.record_audit_event(
+        document_hash=safe_hash,
+        actor_user_id=current_user["user_id"],
+        action="document.deleted",
+        details={
+            "filename": metadata["filename"],
+            "file_type": metadata["file_type"],
+            "char_count": metadata["char_count"],
+            "chunk_count": metadata["chunk_count"],
+        },
+    )
 
     file_store = document_ingestion_service.file_store
     file_deleted = False
@@ -838,7 +922,6 @@ async def delete_document(
         "original_file_deleted": file_deleted,
     }
 
-
 @app.post("/documents/ingest")
 async def ingest_document(
     file: UploadFile = File(...),
@@ -861,6 +944,18 @@ async def ingest_document(
             owner_id=current_user["user_id"],
         )
 
+        document_hash = hashlib.sha256(content).hexdigest()
+
+        document_ingestion_service.store.record_audit_event(
+            document_hash=document_hash,
+            actor_user_id=current_user["user_id"],
+            action="document.uploaded",
+            details={
+                "filename": file.filename or "",
+                "file_size_bytes": len(content),
+            },
+        )
+
         return {
             "status": "processed",
             **result,
@@ -874,7 +969,6 @@ async def ingest_document(
 
     finally:
         await file.close()
-
 
 @app.post("/documents/search")
 async def search_documents(

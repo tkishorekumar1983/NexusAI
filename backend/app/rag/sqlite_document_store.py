@@ -1,7 +1,10 @@
 ﻿
+import json
 import sqlite3
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
@@ -11,7 +14,7 @@ DEFAULT_DATABASE_PATH = (
 
 
 class SQLiteDocumentStore:
-    """Persistent SQLite storage with document-level access control."""
+    """Persistent SQLite storage with document-level access control and audit history."""
 
     def __init__(self, database_path: str | Path | None = None):
         self.database_path = Path(database_path or DEFAULT_DATABASE_PATH)
@@ -25,7 +28,8 @@ class SQLiteDocumentStore:
         return connection
 
     def initialize(self) -> None:
-        """Create document and access tables without modifying existing data."""
+        """Create document, access and audit tables without modifying existing data."""
+
         with self._connect() as connection:
             connection.execute("""
                 CREATE TABLE IF NOT EXISTS documents (
@@ -80,6 +84,32 @@ class SQLiteDocumentStore:
                 ON document_access(user_id, document_hash)
             """)
 
+            # Document audit history.
+            # Intentionally no foreign key to documents:
+            # audit records must survive document deletion.
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS document_audit_logs (
+                    event_id TEXT PRIMARY KEY,
+                    document_hash TEXT NOT NULL,
+                    actor_user_id TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    details_json TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL
+                )
+            """)
+
+            connection.execute("""
+                CREATE INDEX IF NOT EXISTS
+                idx_document_audit_document
+                ON document_audit_logs(document_hash, created_at)
+            """)
+
+            connection.execute("""
+                CREATE INDEX IF NOT EXISTS
+                idx_document_audit_actor
+                ON document_audit_logs(actor_user_id, created_at)
+            """)
+
     def add_document(
         self,
         document_hash: str,
@@ -90,8 +120,10 @@ class SQLiteDocumentStore:
         """
         Insert a new document or preserve an existing identical document.
 
-        Re-uploading the same content must not delete existing access grants.
+        Re-uploading the same content must not delete existing access grants
+        or grant ownership to another user.
         """
+
         if not document_hash:
             raise ValueError("Document hash is required.")
 
@@ -147,12 +179,14 @@ class SQLiteDocumentStore:
 
                 stored_chunk_count = len(chunks)
                 duplicate = False
+
             else:
                 # Same hash means the content is already stored.
-                # Preserve its original metadata, chunks and access grants.
+                # Preserve original metadata, chunks and access grants.
                 stored_chunk_count = int(existing["chunk_count"])
                 duplicate = True
 
+            # Assign ownership only when the document is newly created.
             if owner_id and existing is None:
                 connection.execute("""
                     INSERT INTO document_access (
@@ -177,6 +211,7 @@ class SQLiteDocumentStore:
         permission: str = "read",
     ) -> None:
         """Grant read access without allowing ownership transfer."""
+
         if permission != "read":
             raise ValueError(
                 "Only read permission can be granted through sharing."
@@ -210,6 +245,7 @@ class SQLiteDocumentStore:
         user_id: str,
     ) -> str | None:
         """Return the user's permission for a document."""
+
         with self._connect() as connection:
             row = connection.execute("""
                 SELECT permission
@@ -225,6 +261,7 @@ class SQLiteDocumentStore:
         document_hash: str,
     ) -> list[dict[str, Any]]:
         """List explicit access grants for a document."""
+
         with self._connect() as connection:
             rows = connection.execute("""
                 SELECT
@@ -243,13 +280,13 @@ class SQLiteDocumentStore:
 
         return [dict(row) for row in rows]
 
-
     def revoke_document_access(
         self,
         document_hash: str,
         user_id: str,
     ) -> bool:
         """Revoke read access only. Ownership cannot be revoked."""
+
         with self._connect() as connection:
             cursor = connection.execute("""
                 DELETE FROM document_access
@@ -267,12 +304,14 @@ class SQLiteDocumentStore:
         is_admin: bool = False,
     ) -> bool:
         """Check whether a user can access a document."""
+
         if is_admin:
             with self._connect() as connection:
                 row = connection.execute(
                     "SELECT 1 FROM documents WHERE document_hash = ?",
                     (document_hash,),
                 ).fetchone()
+
             return row is not None
 
         with self._connect() as connection:
@@ -290,6 +329,7 @@ class SQLiteDocumentStore:
         is_admin: bool = False,
     ) -> list[dict[str, Any]]:
         """Return only chunks the requesting user is authorized to search."""
+
         with self._connect() as connection:
             if is_admin:
                 rows = connection.execute("""
@@ -303,6 +343,7 @@ class SQLiteDocumentStore:
                     FROM document_chunks
                     ORDER BY document_hash, chunk_index
                 """).fetchall()
+
             else:
                 rows = connection.execute("""
                     SELECT
@@ -323,6 +364,7 @@ class SQLiteDocumentStore:
 
     def get_all_chunks(self) -> list[dict[str, Any]]:
         """Return all chunks for trusted internal use."""
+
         with self._connect() as connection:
             rows = connection.execute("""
                 SELECT
@@ -374,6 +416,7 @@ class SQLiteDocumentStore:
         is_admin: bool = False,
     ) -> dict[str, Any] | None:
         """Return a document only when the user has access."""
+
         if not self.can_access_document(
             document_hash,
             user_id,
@@ -385,6 +428,7 @@ class SQLiteDocumentStore:
 
     def count_documents(self) -> int:
         """Return the total number of stored documents."""
+
         with self._connect() as connection:
             row = connection.execute(
                 "SELECT COUNT(*) AS total FROM documents"
@@ -398,6 +442,7 @@ class SQLiteDocumentStore:
         is_admin: bool = False,
     ) -> int:
         """Count documents visible to the requesting user."""
+
         if is_admin:
             return self.count_documents()
 
@@ -421,6 +466,7 @@ class SQLiteDocumentStore:
         offset: int = 0,
     ) -> list[dict[str, Any]]:
         """Return all document metadata without loading chunks."""
+
         if not 1 <= limit <= 100:
             raise ValueError("Limit must be between 1 and 100.")
 
@@ -451,6 +497,7 @@ class SQLiteDocumentStore:
         offset: int = 0,
     ) -> list[dict[str, Any]]:
         """List only documents visible to the requesting user."""
+
         if not 1 <= limit <= 100:
             raise ValueError("Limit must be between 1 and 100.")
 
@@ -483,7 +530,11 @@ class SQLiteDocumentStore:
         self,
         document_hash: str,
     ) -> dict[str, Any] | None:
-        """Delete a document and its chunks and access grants."""
+        """Delete a document and its chunks and access grants.
+
+        Audit history is intentionally preserved.
+        """
+
         if not document_hash:
             raise ValueError("Document hash is required.")
 
@@ -510,8 +561,122 @@ class SQLiteDocumentStore:
 
         return dict(document)
 
+    def record_audit_event(
+        self,
+        document_hash: str,
+        actor_user_id: str,
+        action: str,
+        details: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Record an immutable document audit event."""
+
+        if not isinstance(document_hash, str) or not document_hash.strip():
+            raise ValueError("Document hash is required.")
+
+        if not isinstance(actor_user_id, str) or not actor_user_id.strip():
+            raise ValueError("Actor user ID is required.")
+
+        if not isinstance(action, str) or not action.strip():
+            raise ValueError("Audit action is required.")
+
+        if details is not None and not isinstance(details, dict):
+            raise ValueError("Audit details must be a dictionary.")
+
+        details_json = json.dumps(
+            details or {},
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+
+        event = {
+            "event_id": str(uuid4()),
+            "document_hash": document_hash.strip(),
+            "actor_user_id": actor_user_id.strip(),
+            "action": action.strip(),
+            "details_json": details_json,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+
+        with self._connect() as connection:
+            connection.execute("""
+                INSERT INTO document_audit_logs (
+                    event_id,
+                    document_hash,
+                    actor_user_id,
+                    action,
+                    details_json,
+                    created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?)
+            """, (
+                event["event_id"],
+                event["document_hash"],
+                event["actor_user_id"],
+                event["action"],
+                event["details_json"],
+                event["created_at"],
+            ))
+
+        return {
+            "event_id": event["event_id"],
+            "document_hash": event["document_hash"],
+            "actor_user_id": event["actor_user_id"],
+            "action": event["action"],
+            "details": json.loads(event["details_json"]),
+            "created_at": event["created_at"],
+        }
+
+    def list_audit_events(
+        self,
+        document_hash: str,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        """Return audit history for a document."""
+
+        if not isinstance(document_hash, str) or not document_hash.strip():
+            raise ValueError("Document hash is required.")
+
+        if not 1 <= limit <= 100:
+            raise ValueError("Limit must be between 1 and 100.")
+
+        if offset < 0:
+            raise ValueError("Offset cannot be negative.")
+
+        with self._connect() as connection:
+            rows = connection.execute("""
+                SELECT
+                    event_id,
+                    document_hash,
+                    actor_user_id,
+                    action,
+                    details_json,
+                    created_at
+                FROM document_audit_logs
+                WHERE document_hash = ?
+                ORDER BY created_at DESC, event_id DESC
+                LIMIT ? OFFSET ?
+            """, (
+                document_hash.strip(),
+                limit,
+                offset,
+            )).fetchall()
+
+        events = []
+
+        for row in rows:
+            event = dict(row)
+            event["details"] = json.loads(event.pop("details_json"))
+            events.append(event)
+
+        return events
+
     def clear(self) -> None:
-        """Clear document records, chunks and their access grants."""
+        """Clear document records, chunks and access grants.
+
+        Audit history is retained.
+        """
+
         with self._connect() as connection:
             connection.execute("DELETE FROM document_access")
             connection.execute("DELETE FROM document_chunks")

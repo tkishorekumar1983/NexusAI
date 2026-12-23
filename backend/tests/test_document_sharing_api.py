@@ -362,3 +362,136 @@ def test_reader_cannot_become_owner_by_reuploading_same_document(
         document_hash=owned_document,
         user_id="owner-001",
     ) == "owner"
+
+
+def test_owner_can_view_document_audit_history(
+    sharing_environment,
+    owned_document,
+):
+    store = sharing_environment["store"]
+
+    store.record_audit_event(
+        document_hash=owned_document,
+        actor_user_id="owner-001",
+        action="document.uploaded",
+        details={"filename": "sharing-guide.txt"},
+    )
+
+    response = client.get(
+        f"/documents/{owned_document}/audit"
+    )
+
+    assert response.status_code == 200
+
+    payload = response.json()
+
+    assert payload["status"] == "success"
+    assert payload["document_hash"] == owned_document
+    assert payload["total_returned"] >= 1
+
+    assert any(
+        event["action"] == "document.uploaded"
+        for event in payload["events"]
+    )
+
+
+def test_admin_can_view_document_audit_history(
+    sharing_environment,
+    owned_document,
+):
+    sharing_environment["current_user"].update({
+        "user_id": "admin-001",
+        "email": "admin@example.com",
+        "role": "admin",
+    })
+
+    response = client.get(
+        f"/documents/{owned_document}/audit"
+    )
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "success"
+
+
+def test_reader_cannot_view_document_audit_history(
+    sharing_environment,
+    owned_document,
+):
+    store = sharing_environment["store"]
+
+    store.grant_document_access(
+        owned_document,
+        "reader-001",
+        "read",
+    )
+
+    sharing_environment["current_user"].update({
+        "user_id": "reader-001",
+        "email": "reader@example.com",
+        "role": "user",
+    })
+
+    response = client.get(
+        f"/documents/{owned_document}/audit"
+    )
+
+    assert response.status_code == 403
+
+
+def test_admin_can_view_audit_history_after_document_deletion(
+    sharing_environment,
+    owned_document,
+):
+    store = sharing_environment["store"]
+
+    store.record_audit_event(
+        document_hash=owned_document,
+        actor_user_id="owner-001",
+        action="document.uploaded",
+        details={"filename": "sharing-guide.txt"},
+    )
+
+    deleted = store.delete_document(owned_document)
+
+    assert deleted is not None
+    assert store.get_document(owned_document) is None
+
+    sharing_environment["current_user"].update({
+        "user_id": "admin-001",
+        "email": "admin@example.com",
+        "role": "admin",
+    })
+
+    response = client.get(
+        f"/documents/{owned_document}/audit"
+    )
+
+    assert response.status_code == 200
+
+    events = response.json()["events"]
+
+    assert any(
+        event["action"] == "document.uploaded"
+        for event in events
+    )
+
+
+def test_non_admin_cannot_view_deleted_document_audit_history(
+    sharing_environment,
+    owned_document,
+):
+    store = sharing_environment["store"]
+
+    store.record_audit_event(
+        document_hash=owned_document,
+        actor_user_id="owner-001",
+        action="document.uploaded",
+    )
+
+    store.delete_document(owned_document)
+
+    response = client.get(
+        f"/documents/{owned_document}/audit"
+    )
+
+    assert response.status_code == 404
