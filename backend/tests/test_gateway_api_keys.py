@@ -1,4 +1,4 @@
-﻿import sqlite3
+import sqlite3
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -182,6 +182,7 @@ def test_api_key_rpm_limit_returns_http_429(
     created = create_test_team(
         gateway_store,
         rpm=1,
+        budget_inr=0,
     )
 
     monkeypatch.setattr(

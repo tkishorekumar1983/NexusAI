@@ -3,6 +3,8 @@ import math
 import json
 import secrets
 import sqlite3
+import uuid
+from decimal import Decimal, InvalidOperation
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -28,6 +30,11 @@ def hash_api_key(api_key: str) -> str:
         raise ValueError("API key is required.")
 
     return hashlib.sha256(api_key.encode("utf-8")).hexdigest()
+
+
+
+class BudgetExceededError(ValueError):
+    """Raised when a team's available budget cannot cover a reservation."""
 
 
 class SQLiteGatewayStore:
@@ -129,6 +136,58 @@ class SQLiteGatewayStore:
             connection.execute("""
                 CREATE INDEX IF NOT EXISTS idx_gateway_request_events_team_time
                 ON gateway_request_events(team_id, requested_at)
+            """)
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS gateway_budget_reservations (
+                    reservation_id TEXT PRIMARY KEY,
+                    team_id TEXT NOT NULL,
+                    estimated_cost_inr TEXT NOT NULL,
+                    status TEXT NOT NULL CHECK (
+                        status IN (
+                            'reserved',
+                            'reconciled',
+                            'released',
+                            'unresolved'
+                        )
+                    ),
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    FOREIGN KEY (team_id)
+                        REFERENCES gateway_teams(team_id)
+                        ON DELETE CASCADE
+                )
+            """)
+
+            connection.execute("""
+                CREATE INDEX IF NOT EXISTS
+                idx_gateway_budget_reservations_team_status
+                ON gateway_budget_reservations(team_id, status)
+            """)
+
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS gateway_usage_ledger (
+                    usage_id TEXT PRIMARY KEY,
+                    reservation_id TEXT NOT NULL UNIQUE,
+                    team_id TEXT NOT NULL,
+                    provider TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    prompt_tokens INTEGER NOT NULL CHECK (prompt_tokens >= 0),
+                    completion_tokens INTEGER NOT NULL CHECK (completion_tokens >= 0),
+                    total_tokens INTEGER NOT NULL CHECK (total_tokens >= 0),
+                    cost_inr TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (reservation_id)
+                        REFERENCES gateway_budget_reservations(reservation_id),
+                    FOREIGN KEY (team_id)
+                        REFERENCES gateway_teams(team_id)
+                        ON DELETE CASCADE
+                )
+            """)
+
+            connection.execute("""
+                CREATE INDEX IF NOT EXISTS
+                idx_gateway_usage_ledger_team_time
+                ON gateway_usage_ledger(team_id, created_at)
             """)
 
     @staticmethod
@@ -543,5 +602,310 @@ class SQLiteGatewayStore:
 
         return [dict(row) for row in rows]
 
+
+
+    @staticmethod
+    def _validated_money(value: Decimal | str | int | float) -> Decimal:
+        """Validate a non-negative finite INR amount."""
+        if isinstance(value, bool):
+            raise ValueError("Monetary amount must be a valid number.")
+
+        try:
+            amount = Decimal(str(value))
+        except (InvalidOperation, TypeError, ValueError) as exc:
+            raise ValueError("Monetary amount must be a valid number.") from exc
+
+        if not amount.is_finite() or amount < 0:
+            raise ValueError("Monetary amount must be finite and non-negative.")
+
+        return amount
+
+    def reserve_budget(
+        self,
+        team_id: str,
+        estimated_cost_inr: Decimal | str | int | float,
+    ) -> str:
+        """
+        Atomically reserve estimated spend.
+
+        A zero team budget means unlimited spend. Reservations are still
+        recorded for accounting and reconciliation.
+        """
+        if not isinstance(team_id, str) or not team_id.strip():
+            raise ValueError("A valid team ID is required.")
+
+        estimate = self._validated_money(estimated_cost_inr)
+        reservation_id = f"res_{uuid.uuid4().hex}"
+        now = utc_iso()
+
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+
+            team = connection.execute(
+                """
+                SELECT budget_inr
+                FROM gateway_teams
+                WHERE team_id = ?
+                """,
+                (team_id,),
+            ).fetchone()
+
+            if team is None:
+                raise ValueError("Team not found.")
+
+            budget = Decimal(str(team["budget_inr"]))
+
+            ledger_rows = connection.execute(
+                """
+                SELECT cost_inr
+                FROM gateway_usage_ledger
+                WHERE team_id = ?
+                """,
+                (team_id,),
+            ).fetchall()
+
+            reserved_rows = connection.execute(
+                """
+                SELECT estimated_cost_inr
+                FROM gateway_budget_reservations
+                WHERE team_id = ?
+                  AND status IN ('reserved', 'unresolved')
+                """,
+                (team_id,),
+            ).fetchall()
+
+            spent = sum(
+                (Decimal(row["cost_inr"]) for row in ledger_rows),
+                Decimal("0"),
+            )
+            held = sum(
+                (
+                    Decimal(row["estimated_cost_inr"])
+                    for row in reserved_rows
+                ),
+                Decimal("0"),
+            )
+
+            if budget > 0 and spent + held + estimate > budget:
+                raise BudgetExceededError(
+                    "Team budget would be exceeded by this request."
+                )
+
+            connection.execute(
+                """
+                INSERT INTO gateway_budget_reservations (
+                    reservation_id,
+                    team_id,
+                    estimated_cost_inr,
+                    status,
+                    created_at,
+                    updated_at
+                )
+                VALUES (?, ?, ?, 'reserved', ?, ?)
+                """,
+                (
+                    reservation_id,
+                    team_id,
+                    str(estimate),
+                    now,
+                    now,
+                ),
+            )
+
+        return reservation_id
+
+    def settle_budget_reservation(
+        self,
+        reservation_id: str,
+        provider: str,
+        model: str,
+        prompt_tokens: int,
+        completion_tokens: int,
+        cost_inr: Decimal | str | int | float,
+    ) -> dict[str, Any]:
+        """Atomically reconcile a reservation with actual provider usage."""
+        if not isinstance(provider, str) or not provider.strip():
+            raise ValueError("Provider is required.")
+        if not isinstance(model, str) or not model.strip():
+            raise ValueError("Model is required.")
+
+        for field_name, value in (
+            ("prompt_tokens", prompt_tokens),
+            ("completion_tokens", completion_tokens),
+        ):
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError(f"{field_name} must be a non-negative integer.")
+
+        actual_cost = self._validated_money(cost_inr)
+        total_tokens = prompt_tokens + completion_tokens
+        now = utc_iso()
+        usage_id = f"usage_{uuid.uuid4().hex}"
+
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+
+            reservation = connection.execute(
+                """
+                SELECT team_id, status
+                FROM gateway_budget_reservations
+                WHERE reservation_id = ?
+                """,
+                (reservation_id,),
+            ).fetchone()
+
+            if reservation is None:
+                raise ValueError("Budget reservation not found.")
+
+            if reservation["status"] != "reserved":
+                raise ValueError(
+                    "Only an active reservation can be reconciled."
+                )
+
+            connection.execute(
+                """
+                INSERT INTO gateway_usage_ledger (
+                    usage_id,
+                    reservation_id,
+                    team_id,
+                    provider,
+                    model,
+                    prompt_tokens,
+                    completion_tokens,
+                    total_tokens,
+                    cost_inr,
+                    created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    usage_id,
+                    reservation_id,
+                    reservation["team_id"],
+                    provider.strip().lower(),
+                    model.strip(),
+                    prompt_tokens,
+                    completion_tokens,
+                    total_tokens,
+                    str(actual_cost),
+                    now,
+                ),
+            )
+
+            connection.execute(
+                """
+                UPDATE gateway_budget_reservations
+                SET status = 'reconciled',
+                    updated_at = ?
+                WHERE reservation_id = ?
+                  AND status = 'reserved'
+                """,
+                (now, reservation_id),
+            )
+
+        return {
+            "usage_id": usage_id,
+            "reservation_id": reservation_id,
+            "team_id": reservation["team_id"],
+            "provider": provider.strip().lower(),
+            "model": model.strip(),
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": total_tokens,
+            "cost_inr": str(actual_cost),
+        }
+
+    def release_budget_reservation(self, reservation_id: str) -> bool:
+        """Release an active reservation after a failed provider request."""
+        with self._connect() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE gateway_budget_reservations
+                SET status = 'released',
+                    updated_at = ?
+                WHERE reservation_id = ?
+                  AND status = 'reserved'
+                """,
+                (utc_iso(), reservation_id),
+            )
+            return cursor.rowcount == 1
+
+    def mark_budget_reservation_unresolved(
+        self,
+        reservation_id: str,
+    ) -> bool:
+        """
+        Retain the reservation when a provider succeeded but reliable
+        token usage was unavailable. It must not be silently released.
+        """
+        with self._connect() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE gateway_budget_reservations
+                SET status = 'unresolved',
+                    updated_at = ?
+                WHERE reservation_id = ?
+                  AND status = 'reserved'
+                """,
+                (utc_iso(), reservation_id),
+            )
+            return cursor.rowcount == 1
+
+    def get_team_budget_summary(self, team_id: str) -> dict[str, Any]:
+        """Return settled spend and currently held reservations."""
+        with self._connect() as connection:
+            team = connection.execute(
+                """
+                SELECT budget_inr
+                FROM gateway_teams
+                WHERE team_id = ?
+                """,
+                (team_id,),
+            ).fetchone()
+
+            if team is None:
+                raise ValueError("Team not found.")
+
+            ledger_rows = connection.execute(
+                """
+                SELECT cost_inr
+                FROM gateway_usage_ledger
+                WHERE team_id = ?
+                """,
+                (team_id,),
+            ).fetchall()
+
+            reservation_rows = connection.execute(
+                """
+                SELECT estimated_cost_inr
+                FROM gateway_budget_reservations
+                WHERE team_id = ?
+                  AND status IN ('reserved', 'unresolved')
+                """,
+                (team_id,),
+            ).fetchall()
+
+        spent = sum(
+            (Decimal(row["cost_inr"]) for row in ledger_rows),
+            Decimal("0"),
+        )
+        held = sum(
+            (
+                Decimal(row["estimated_cost_inr"])
+                for row in reservation_rows
+            ),
+            Decimal("0"),
+        )
+        budget = Decimal(str(team["budget_inr"]))
+
+        return {
+            "team_id": team_id,
+            "budget_inr": str(budget),
+            "spent_inr": str(spent),
+            "reserved_inr": str(held),
+            "remaining_inr": (
+                None if budget == 0 else str(max(Decimal("0"), budget - spent - held))
+            ),
+            "unlimited": budget == 0,
+        }
 
 sqlite_gateway_store = SQLiteGatewayStore()
