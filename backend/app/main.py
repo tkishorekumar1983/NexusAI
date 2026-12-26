@@ -54,6 +54,7 @@ from app.services.ollama_service import ollama_service
 from app.ingestion.service import document_ingestion_service
 from app.rag.search_service import document_search_service
 from app.web import router as web_router
+from app.gateway.router import router as gateway_router
 
 from app.ingestion.document_loader import (
     DocumentLoadError,
@@ -96,6 +97,7 @@ app.mount(
 )
 
 app.include_router(web_router)
+app.include_router(gateway_router)
 
 
 app.add_middleware(
