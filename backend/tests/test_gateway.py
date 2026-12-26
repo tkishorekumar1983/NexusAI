@@ -355,7 +355,25 @@ def test_gateway_rejects_invalid_request():
     assert response.status_code == 422
 
 
-def test_gateway_rejects_streaming_until_implemented():
+def test_gateway_streams_server_sent_events(monkeypatch):
+    async def fake_stream(**kwargs):
+        yield {
+            "response": "NexusAI streaming works.",
+            "done": False,
+        }
+        yield {
+            "response": "",
+            "done": True,
+            "prompt_eval_count": 10,
+            "eval_count": 5,
+        }
+
+    monkeypatch.setattr(
+        PROVIDERS["ollama"],
+        "generate_stream",
+        fake_stream,
+    )
+
     response = client.post(
         "/v1/chat/completions",
         json={
@@ -370,4 +388,8 @@ def test_gateway_rejects_streaming_until_implemented():
         },
     )
 
-    assert response.status_code == 501
+    assert response.status_code == 200
+    assert "text/event-stream" in response.headers["content-type"]
+    assert "NexusAI streaming works." in response.text
+    assert "chat.completion.chunk" in response.text
+    assert "data: [DONE]" in response.text

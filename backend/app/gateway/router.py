@@ -8,6 +8,7 @@ import uuid
 from decimal import Decimal
 
 from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import StreamingResponse
 
 from app.gateway.authentication import get_gateway_identity
 from app.core.config import DEFAULT_MODEL
@@ -210,6 +211,9 @@ async def execute_provider(
     messages: list[dict],
     max_tokens: int,
     temperature: float | None,
+    tools: list[dict] | None = None,
+    tool_choice=None,
+    parallel_tool_calls: bool | None = None,
 ) -> dict:
     """Execute one provider with bounded retries."""
 
@@ -223,6 +227,9 @@ async def execute_provider(
                 messages=messages,
                 max_tokens=max_tokens,
                 temperature=temperature,
+                tools=tools,
+                tool_choice=tool_choice,
+                parallel_tool_calls=parallel_tool_calls,
             )
 
             provider_circuit_breaker.record_success(provider_name)
@@ -266,6 +273,9 @@ async def execute_with_failover(
     messages: list[dict],
     max_tokens: int,
     temperature: float | None,
+    tools: list[dict] | None = None,
+    tool_choice=None,
+    parallel_tool_calls: bool | None = None,
 ) -> dict:
     """Try the primary provider and then available fallbacks."""
 
@@ -285,6 +295,9 @@ async def execute_with_failover(
                 messages=messages,
                 max_tokens=max_tokens,
                 temperature=temperature,
+                tools=tools,
+                tool_choice=tool_choice,
+                parallel_tool_calls=parallel_tool_calls,
             )
 
             result["fallback_used"] = (
@@ -343,19 +356,364 @@ def mark_unresolved_safely(reservation_id: str | None) -> None:
         pass
 
 
+
+
+async def _stream_chat_completion(
+    request: ChatCompletionRequest,
+    current_user: dict,
+):
+    """Prepare and stream an OpenAI-compatible chat completion."""
+
+    primary_provider, primary_model = resolve_provider(request.model)
+    candidates = build_provider_candidates(primary_provider, primary_model)
+
+    is_api_key = current_user.get("auth_type") == "api_key"
+    routing_policy = (
+        current_user.get("routing_policy", "balanced")
+        if is_api_key else "balanced"
+    )
+
+    pricing_registry = None
+
+    try:
+        if routing_policy == "cheapest":
+            pricing_registry = load_pricing_registry()
+
+        candidates = order_candidates(
+            policy=routing_policy,
+            candidates=candidates,
+            pricing_registry=pricing_registry,
+            performance_tracker=provider_performance_tracker,
+        )
+    except (RoutingConfigurationError, PricingConfigurationError) as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={"error": "routing_configuration_error", "message": str(exc)},
+        ) from exc
+
+    messages = [message.model_dump(exclude_none=True) for message in request.messages]
+    tools = (
+        [tool.model_dump(exclude_none=True) for tool in request.tools]
+        if request.tools else None
+    )
+    max_tokens = request.max_tokens or 1024
+
+    budgeted = False
+    reservation_id = None
+
+    if is_api_key:
+        allowed, retry_after = sqlite_gateway_store.consume_request_slot(
+            team_id=current_user["team_id"],
+            rpm_limit=current_user["rpm_limit"],
+        )
+        if not allowed:
+            raise HTTPException(
+                status_code=429,
+                detail={
+                    "error": "rate_limit_exceeded",
+                    "message": "Team request-per-minute limit exceeded.",
+                    "retry_after_seconds": retry_after,
+                },
+                headers={"Retry-After": str(retry_after)},
+            )
+
+        try:
+            team_budget = Decimal(str(current_user.get("budget_inr", 0)))
+        except Exception as exc:
+            raise HTTPException(
+                status_code=500,
+                detail="Team budget configuration is invalid.",
+            ) from exc
+
+        if not team_budget.is_finite() or team_budget < 0:
+            raise HTTPException(
+                status_code=500,
+                detail="Team budget configuration is invalid.",
+            )
+
+        budgeted = team_budget > 0
+
+    if budgeted:
+        try:
+            if pricing_registry is None:
+                pricing_registry = load_pricing_registry()
+
+            prompt_estimate, completion_estimate = estimate_request_tokens(
+                messages, max_tokens
+            )
+            estimated_cost = estimate_maximum_cost(
+                candidates,
+                prompt_estimate,
+                completion_estimate,
+                pricing_registry,
+            )
+            reservation_id = sqlite_gateway_store.reserve_budget(
+                team_id=current_user["team_id"],
+                estimated_cost_inr=estimated_cost,
+            )
+        except PricingConfigurationError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail={"error": "pricing_configuration_error", "message": str(exc)},
+            ) from exc
+        except BudgetExceededError as exc:
+            raise HTTPException(
+                status_code=402,
+                detail={"error": "budget_exceeded", "message": str(exc)},
+            ) from exc
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail={"error": "budget_reservation_error", "message": str(exc)},
+            ) from exc
+
+    # Open the first provider stream before returning the response. This allows
+    # failover while no response bytes have yet been sent to the client.
+    selected = None
+    first_event = None
+    attempted = []
+    last_error = None
+
+    for provider_name, model in candidates:
+        if not provider_circuit_breaker.is_available(provider_name):
+            continue
+
+        attempted.append(provider_name)
+        provider = PROVIDERS[provider_name]
+        stream = None
+
+        try:
+            stream = provider.generate_stream(
+                model=model,
+                messages=messages,
+                max_tokens=max_tokens,
+                temperature=request.temperature,
+                tools=tools,
+                tool_choice=request.tool_choice,
+                parallel_tool_calls=request.parallel_tool_calls,
+            )
+
+            first_event = await anext(stream)
+            selected = (provider_name, model, stream)
+            break
+
+        except StopAsyncIteration:
+            last_error = GatewayProviderError(
+                "Provider returned an empty stream.",
+                provider_name,
+                502,
+                retryable=True,
+            )
+            provider_circuit_breaker.record_failure(provider_name)
+
+        except GatewayProviderError as exc:
+            last_error = exc
+            if exc.retryable:
+                provider_circuit_breaker.record_failure(provider_name)
+            else:
+                provider_circuit_breaker.release_probe(provider_name)
+                break
+
+        except Exception:
+            provider_circuit_breaker.record_failure(provider_name)
+            last_error = GatewayProviderError(
+                "Provider could not start streaming.",
+                provider_name,
+                502,
+                retryable=True,
+            )
+
+        finally:
+            if selected is None and stream is not None:
+                try:
+                    await stream.aclose()
+                except Exception:
+                    pass
+
+        if last_error is not None and not last_error.failover:
+            break
+
+    if selected is None:
+        release_reservation_safely(reservation_id)
+        if last_error:
+            raise HTTPException(
+                status_code=last_error.status_code,
+                detail={
+                    "error": "provider_error",
+                    "provider": last_error.provider,
+                    "message": str(last_error),
+                },
+            ) from last_error
+        raise HTTPException(
+            status_code=503,
+            detail="All configured providers are currently unavailable.",
+        )
+
+    provider_name, model, provider_stream = selected
+    response_id = f"chatcmpl-{uuid.uuid4().hex}"
+    created = int(time.time())
+    started = time.perf_counter()
+
+    async def event_generator():
+        prompt_tokens = None
+        completion_tokens = None
+        completed = False
+        first = True
+
+        async def emit_provider_event(event):
+            nonlocal prompt_tokens, completion_tokens
+
+            if not isinstance(event, dict):
+                return None
+
+            # Native Ollama NDJSON -> OpenAI-compatible chunk.
+            if "response" in event or "done" in event:
+                if event.get("prompt_eval_count") is not None:
+                    prompt_tokens = event["prompt_eval_count"]
+                if event.get("eval_count") is not None:
+                    completion_tokens = event["eval_count"]
+
+                response_text = event.get("response") or ""
+                if response_text:
+                    return {
+                        "id": response_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model,
+                        "choices": [{
+                            "index": 0,
+                            "delta": {"content": response_text},
+                            "finish_reason": "stop" if event.get("done") else None,
+                        }],
+                    }
+                return None
+
+            usage_data = event.get("usage")
+            if isinstance(usage_data, dict):
+                prompt_tokens = usage_data.get("prompt_tokens", prompt_tokens)
+                completion_tokens = usage_data.get(
+                    "completion_tokens", completion_tokens
+                )
+
+            # Preserve provider choice deltas, including tool_calls.
+            event["id"] = response_id
+            event["object"] = "chat.completion.chunk"
+            event["created"] = created
+            event["model"] = model
+            return event
+
+        try:
+            chunk = await emit_provider_event(first_event)
+            if chunk is not None:
+                chunk["nexusai"] = {
+                    "provider": provider_name,
+                    "fallback_used": provider_name != candidates[0][0],
+                    "attempted_providers": attempted,
+                }
+                first = False
+                yield "data: " + json.dumps(chunk, ensure_ascii=False) + "\n\n"
+
+            async for event in provider_stream:
+                chunk = await emit_provider_event(event)
+                if chunk is not None:
+                    if first:
+                        chunk["nexusai"] = {
+                            "provider": provider_name,
+                            "fallback_used": provider_name != candidates[0][0],
+                            "attempted_providers": attempted,
+                        }
+                        first = False
+
+                    yield "data: " + json.dumps(chunk, ensure_ascii=False) + "\n\n"
+
+            completed = True
+            provider_circuit_breaker.record_success(provider_name)
+            provider_performance_tracker.record(
+                provider_name,
+                (time.perf_counter() - started) * 1000,
+            )
+
+            if budgeted:
+                try:
+                    if (
+                        isinstance(prompt_tokens, bool)
+                        or not isinstance(prompt_tokens, int)
+                        or isinstance(completion_tokens, bool)
+                        or not isinstance(completion_tokens, int)
+                        or prompt_tokens < 0
+                        or completion_tokens < 0
+                    ):
+                        raise UsageUnavailableError(
+                            "Streaming usage was not returned reliably."
+                        )
+
+                    from app.gateway.usage import TokenUsage
+
+                    usage = TokenUsage(
+                        prompt_tokens=prompt_tokens,
+                        completion_tokens=completion_tokens,
+                        total_tokens=prompt_tokens + completion_tokens,
+                    )
+                    pricing = get_model_pricing(
+                        provider_name, model, pricing_registry
+                    )
+                    cost = calculate_cost_inr(usage, pricing)
+
+                    sqlite_gateway_store.settle_budget_reservation(
+                        reservation_id=reservation_id,
+                        provider=provider_name,
+                        model=model,
+                        prompt_tokens=prompt_tokens,
+                        completion_tokens=completion_tokens,
+                        cost_inr=cost,
+                    )
+                except Exception:
+                    mark_unresolved_safely(reservation_id)
+
+            yield "data: [DONE]\n\n"
+
+        except asyncio.CancelledError:
+            mark_unresolved_safely(reservation_id)
+            raise
+
+        except Exception:
+            if budgeted:
+                mark_unresolved_safely(reservation_id)
+            provider_circuit_breaker.record_failure(provider_name)
+            error = {
+                "error": {
+                    "message": "The provider stream was interrupted.",
+                    "type": "stream_error",
+                }
+            }
+            yield "data: " + json.dumps(error) + "\n\n"
+
+        finally:
+            if not completed and budgeted:
+                mark_unresolved_safely(reservation_id)
+            try:
+                await provider_stream.aclose()
+            except Exception:
+                pass
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
 @router.post("/chat/completions")
 async def create_chat_completion(
     request: ChatCompletionRequest,
     current_user: dict = Depends(get_gateway_identity),
 ):
     if request.stream:
-        raise HTTPException(
-            status_code=501,
-            detail=(
-                "Streaming is not implemented yet. "
-                "Set stream=false."
-            ),
-        )
+        return await _stream_chat_completion(request, current_user)
 
     primary_provider, primary_model = resolve_provider(
         request.model
@@ -512,6 +870,12 @@ async def create_chat_completion(
             messages=messages,
             max_tokens=max_tokens,
             temperature=request.temperature,
+            tools=(
+                [tool.model_dump(exclude_none=True) for tool in request.tools]
+                if request.tools else None
+            ),
+            tool_choice=request.tool_choice,
+            parallel_tool_calls=request.parallel_tool_calls,
         )
 
         provider_performance_tracker.record(
@@ -616,9 +980,16 @@ async def create_chat_completion(
                 "index": 0,
                 "message": {
                     "role": "assistant",
-                    "content": result["content"],
+                    "content": result.get("content"),
+                    **(
+                        {"tool_calls": result["tool_calls"]}
+                        if result.get("tool_calls") else {}
+                    ),
                 },
-                "finish_reason": "stop",
+                "finish_reason": (
+                    result.get("finish_reason")
+                    or ("tool_calls" if result.get("tool_calls") else "stop")
+                ),
             }
         ],
         "usage": {

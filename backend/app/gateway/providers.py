@@ -1,4 +1,5 @@
-﻿import os
+﻿import json
+import os
 import time
 from typing import Any
 
@@ -86,6 +87,9 @@ async def _openai_compatible_request(
     max_tokens: int,
     temperature: float | None,
     use_completion_token_parameter: bool = False,
+    tools: list[dict[str, Any]] | None = None,
+    tool_choice: Any = None,
+    parallel_tool_calls: bool | None = None,
 ) -> dict[str, Any]:
 
     payload = {
@@ -101,6 +105,15 @@ async def _openai_compatible_request(
 
     if temperature is not None:
         payload["temperature"] = temperature
+
+    if tools:
+        payload["tools"] = tools
+
+    if tool_choice is not None:
+        payload["tool_choice"] = tool_choice
+
+    if parallel_tool_calls is not None:
+        payload["parallel_tool_calls"] = parallel_tool_calls
 
     started = time.perf_counter()
 
@@ -162,7 +175,24 @@ async def _openai_compatible_request(
         )
 
     try:
-        content = _extract_content(data)
+        choices = data.get("choices") or []
+        if not choices or not isinstance(choices[0], dict):
+            raise ValueError("Completion choices are missing.")
+
+        message = choices[0].get("message") or {}
+        if not isinstance(message, dict):
+            raise ValueError("Completion message is invalid.")
+
+        content = message.get("content")
+        tool_calls = message.get("tool_calls")
+        finish_reason = choices[0].get("finish_reason")
+
+        if content is not None and not isinstance(content, str):
+            raise ValueError("Completion content is invalid.")
+
+        if tool_calls is not None and not isinstance(tool_calls, list):
+            raise ValueError("Completion tool calls are invalid.")
+
     except (ValueError, TypeError, AttributeError) as exc:
         raise GatewayProviderError(
             f"{provider_name} returned an unsupported completion.",
@@ -171,7 +201,7 @@ async def _openai_compatible_request(
             retryable=True,
         ) from exc
 
-    if not content:
+    if not content and not tool_calls:
         raise GatewayProviderError(
             f"{provider_name} returned an empty completion.",
             provider_name,
@@ -185,6 +215,8 @@ async def _openai_compatible_request(
         "provider": provider_name,
         "model": data.get("model", model),
         "content": content,
+        "tool_calls": tool_calls,
+        "finish_reason": finish_reason,
         "latency_ms": round(
             (time.perf_counter() - started) * 1000, 2
         ),
@@ -194,7 +226,164 @@ async def _openai_compatible_request(
     }
 
 
+async def _openai_compatible_stream(
+    provider_name: str,
+    base_url: str,
+    api_key: str,
+    model: str,
+    messages: list[dict[str, Any]],
+    max_tokens: int,
+    temperature: float | None,
+    tools: list[dict[str, Any]] | None = None,
+    tool_choice: Any = None,
+    parallel_tool_calls: bool | None = None,
+    include_usage: bool = False,
+):
+    """Yield parsed OpenAI-compatible SSE events."""
+
+    payload: dict[str, Any] = {
+        "model": model,
+        "messages": messages,
+        "stream": True,
+    }
+
+    payload["max_tokens"] = _max_tokens(max_tokens)
+
+    if temperature is not None:
+        payload["temperature"] = temperature
+
+    if tools:
+        payload["tools"] = tools
+
+    if tool_choice is not None:
+        payload["tool_choice"] = tool_choice
+
+    if parallel_tool_calls is not None:
+        payload["parallel_tool_calls"] = parallel_tool_calls
+
+    if include_usage:
+        payload["stream_options"] = {"include_usage": True}
+
+    try:
+        async with httpx.AsyncClient(timeout=_timeout()) as client:
+            async with client.stream(
+                "POST",
+                base_url,
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "Content-Type": "application/json",
+                },
+                json=payload,
+            ) as response:
+
+                response.raise_for_status()
+
+                async for line in response.aiter_lines():
+                    line = line.strip()
+
+                    if not line or line.startswith(":"):
+                        continue
+
+                    if not line.startswith("data:"):
+                        continue
+
+                    data_text = line[5:].strip()
+
+                    if data_text == "[DONE]":
+                        return
+
+                    try:
+                        data = json.loads(data_text)
+                    except ValueError as exc:
+                        raise GatewayProviderError(
+                            f"{provider_name} returned invalid stream JSON.",
+                            provider_name,
+                            502,
+                            retryable=False,
+                            failover=False,
+                        ) from exc
+
+                    if not isinstance(data, dict):
+                        raise GatewayProviderError(
+                            f"{provider_name} returned an invalid stream event.",
+                            provider_name,
+                            502,
+                            retryable=False,
+                            failover=False,
+                        )
+
+                    yield data
+
+    except GatewayProviderError:
+        raise
+
+    except httpx.TimeoutException as exc:
+        raise GatewayProviderError(
+            f"{provider_name} streaming request timed out.",
+            provider_name,
+            504,
+            retryable=True,
+        ) from exc
+
+    except httpx.HTTPStatusError as exc:
+        status = exc.response.status_code
+        retryable = status in RETRYABLE_STATUS_CODES
+
+        raise GatewayProviderError(
+            f"{provider_name} streaming returned HTTP {status}.",
+            provider_name,
+            status,
+            retryable=retryable,
+            failover=retryable,
+        ) from exc
+
+    except httpx.HTTPError as exc:
+        raise GatewayProviderError(
+            f"Unable to stream from {provider_name}.",
+            provider_name,
+            502,
+            retryable=True,
+        ) from exc
+
+
+
 class OpenAIProvider:
+
+    async def generate_stream(
+        self,
+        model: str,
+        messages: list[dict[str, Any]],
+        max_tokens: int,
+        temperature: float | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: Any = None,
+        parallel_tool_calls: bool | None = None,
+    ):
+        api_key = os.getenv("OPENAI_API_KEY", "").strip()
+
+        if not api_key:
+            raise GatewayProviderError(
+                "OpenAI API key is not configured.",
+                self.name,
+                503,
+                failover=True,
+            )
+
+        async for event in _openai_compatible_stream(
+            provider_name=self.name,
+            base_url=self.base_url,
+            api_key=api_key,
+            model=model,
+            messages=messages,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            tools=tools,
+            tool_choice=tool_choice,
+            parallel_tool_calls=parallel_tool_calls,
+            include_usage=True,
+        ):
+            yield event
+
     name = "openai"
     base_url = "https://api.openai.com/v1/chat/completions"
 
@@ -204,6 +393,9 @@ class OpenAIProvider:
         messages: list[dict[str, Any]],
         max_tokens: int,
         temperature: float | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: Any = None,
+        parallel_tool_calls: bool | None = None,
     ) -> dict[str, Any]:
 
         api_key = os.getenv("OPENAI_API_KEY", "").strip()
@@ -225,10 +417,49 @@ class OpenAIProvider:
             max_tokens=max_tokens,
             temperature=temperature,
             use_completion_token_parameter=True,
+            tools=tools,
+            tool_choice=tool_choice,
+            parallel_tool_calls=parallel_tool_calls,
         )
 
 
 class GeminiProvider:
+
+    async def generate_stream(
+        self,
+        model: str,
+        messages: list[dict[str, Any]],
+        max_tokens: int,
+        temperature: float | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: Any = None,
+        parallel_tool_calls: bool | None = None,
+    ):
+        api_key = os.getenv("GEMINI_API_KEY", "").strip()
+
+        if not api_key:
+            raise GatewayProviderError(
+                "Gemini API key is not configured.",
+                self.name,
+                503,
+                failover=True,
+            )
+
+        async for event in _openai_compatible_stream(
+            provider_name=self.name,
+            base_url=self.base_url,
+            api_key=api_key,
+            model=model,
+            messages=messages,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            tools=tools,
+            tool_choice=tool_choice,
+            parallel_tool_calls=parallel_tool_calls,
+            include_usage=False,
+        ):
+            yield event
+
     name = "gemini"
     base_url = (
         "https://generativelanguage.googleapis.com/"
@@ -241,6 +472,9 @@ class GeminiProvider:
         messages: list[dict[str, Any]],
         max_tokens: int,
         temperature: float | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: Any = None,
+        parallel_tool_calls: bool | None = None,
     ) -> dict[str, Any]:
 
         api_key = os.getenv("GEMINI_API_KEY", "").strip()
@@ -261,10 +495,82 @@ class GeminiProvider:
             messages=messages,
             max_tokens=max_tokens,
             temperature=temperature,
+            tools=tools,
+            tool_choice=tool_choice,
+            parallel_tool_calls=parallel_tool_calls,
         )
 
 
 class OllamaProvider:
+
+    async def generate_stream(
+        self,
+        model: str,
+        messages: list[dict[str, Any]],
+        max_tokens: int,
+        temperature: float | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: Any = None,
+        parallel_tool_calls: bool | None = None,
+    ):
+        """Yield native Ollama NDJSON events."""
+
+        if tools or tool_choice not in (None, "auto", "none"):
+            raise GatewayProviderError(
+                "Ollama tool calling is not enabled by this provider adapter.",
+                self.name,
+                400,
+                retryable=False,
+                failover=False,
+            )
+
+        prompt = _messages_to_prompt(messages)
+
+        try:
+            async for event in ollama_service.generate_stream(
+                question=prompt,
+                model=model,
+                max_tokens=_max_tokens(max_tokens),
+            ):
+                yield event
+
+        except httpx.TimeoutException as exc:
+            raise GatewayProviderError(
+                "Ollama streaming request timed out.",
+                self.name,
+                504,
+                retryable=True,
+            ) from exc
+
+        except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code
+            retryable = status in RETRYABLE_STATUS_CODES
+
+            raise GatewayProviderError(
+                f"Ollama streaming returned HTTP {status}.",
+                self.name,
+                status,
+                retryable=retryable,
+                failover=retryable,
+            ) from exc
+
+        except httpx.HTTPError as exc:
+            raise GatewayProviderError(
+                "Unable to stream from Ollama.",
+                self.name,
+                502,
+                retryable=True,
+            ) from exc
+
+        except ValueError as exc:
+            raise GatewayProviderError(
+                "Ollama returned invalid streaming data.",
+                self.name,
+                502,
+                retryable=False,
+                failover=False,
+            ) from exc
+
     name = "ollama"
 
     async def generate(
@@ -273,7 +579,19 @@ class OllamaProvider:
         messages: list[dict[str, Any]],
         max_tokens: int,
         temperature: float | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: Any = None,
+        parallel_tool_calls: bool | None = None,
     ) -> dict[str, Any]:
+
+        if tools or tool_choice not in (None, "auto", "none"):
+            raise GatewayProviderError(
+                "Ollama tool calling is not enabled by this provider adapter.",
+                self.name,
+                400,
+                retryable=False,
+                failover=False,
+            )
 
         prompt = _messages_to_prompt(messages)
         started = time.perf_counter()

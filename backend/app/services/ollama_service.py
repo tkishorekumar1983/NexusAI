@@ -77,4 +77,55 @@ class OllamaService:
             "tokens_per_second": tokens_per_second
         }
 
+    async def generate_stream(
+        self,
+        question: str,
+        model: str,
+        max_tokens: int
+    ):
+        """Yield Ollama streaming response objects as NDJSON."""
+
+        import json
+
+        payload = {
+            "model": model,
+            "prompt": question,
+            "stream": True,
+            "keep_alive": "5m",
+            "options": {
+                "num_predict": max_tokens
+            }
+        }
+
+        async with httpx.AsyncClient(
+            base_url=OLLAMA_BASE_URL,
+            timeout=OLLAMA_TIMEOUT
+        ) as client:
+
+            async with client.stream(
+                "POST",
+                "/api/generate",
+                json=payload
+            ) as response:
+
+                response.raise_for_status()
+
+                async for line in response.aiter_lines():
+                    if not line.strip():
+                        continue
+
+                    try:
+                        data = json.loads(line)
+                    except ValueError as exc:
+                        raise ValueError(
+                            "Ollama returned invalid streaming JSON."
+                        ) from exc
+
+                    if not isinstance(data, dict):
+                        raise ValueError(
+                            "Ollama returned an unsupported stream event."
+                        )
+
+                    yield data
+
 ollama_service = OllamaService()
