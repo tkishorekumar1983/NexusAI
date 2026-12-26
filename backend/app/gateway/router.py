@@ -1,4 +1,4 @@
-﻿import asyncio
+import asyncio
 import json
 import math
 import os
@@ -27,6 +27,11 @@ from app.gateway.usage import (
     normalize_usage,
 )
 from app.gateway.resilience import provider_circuit_breaker
+from app.gateway.routing import (
+    RoutingConfigurationError,
+    order_candidates,
+    provider_performance_tracker,
+)
 from app.gateway.store import (
     BudgetExceededError,
     sqlite_gateway_store,
@@ -227,13 +232,21 @@ async def execute_provider(
             last_error = exc
 
             if not exc.retryable:
-                break
+                provider_circuit_breaker.release_probe(provider_name)
+                raise
 
             if attempt < RETRY_ATTEMPTS - 1:
                 delay = INITIAL_BACKOFF_SECONDS * (2 ** attempt)
                 await asyncio.sleep(delay)
 
+        except Exception:
+            # Unexpected provider exceptions must not leave a
+            # half-open recovery probe permanently locked.
+            provider_circuit_breaker.release_probe(provider_name)
+            raise
+
     if last_error is None:
+        provider_circuit_breaker.release_probe(provider_name)
         raise GatewayProviderError(
             "Provider execution failed.",
             provider_name,
@@ -243,9 +256,10 @@ async def execute_provider(
 
     if last_error.retryable:
         provider_circuit_breaker.record_failure(provider_name)
+    else:
+        provider_circuit_breaker.release_probe(provider_name)
 
     raise last_error
-
 
 async def execute_with_failover(
     candidates: list[tuple[str, str]],
@@ -352,6 +366,44 @@ async def create_chat_completion(
         primary_model,
     )
 
+    is_api_key = current_user.get("auth_type") == "api_key"
+    routing_policy = (
+        current_user.get("routing_policy", "balanced")
+        if is_api_key
+        else "balanced"
+    )
+
+    pricing_registry = None
+
+    try:
+        if routing_policy == "cheapest":
+            pricing_registry = load_pricing_registry()
+
+        candidates = order_candidates(
+            policy=routing_policy,
+            candidates=candidates,
+            pricing_registry=pricing_registry,
+            performance_tracker=provider_performance_tracker,
+        )
+
+    except RoutingConfigurationError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "error": "routing_configuration_error",
+                "message": str(exc),
+            },
+        ) from exc
+
+    except PricingConfigurationError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "error": "pricing_configuration_error",
+                "message": str(exc),
+            },
+        ) from exc
+
     messages = [
         message.model_dump()
         for message in request.messages
@@ -359,7 +411,6 @@ async def create_chat_completion(
 
     max_tokens = request.max_tokens or 1024
 
-    is_api_key = current_user.get("auth_type") == "api_key"
     budgeted = False
     reservation_id = None
 
@@ -402,7 +453,8 @@ async def create_chat_completion(
 
     if budgeted:
         try:
-            pricing_registry = load_pricing_registry()
+            if pricing_registry is None:
+                pricing_registry = load_pricing_registry()
 
             estimated_prompt_tokens, estimated_completion_tokens = (
                 estimate_request_tokens(
@@ -460,6 +512,11 @@ async def create_chat_completion(
             messages=messages,
             max_tokens=max_tokens,
             temperature=request.temperature,
+        )
+
+        provider_performance_tracker.record(
+            result["provider"],
+            result["latency_ms"],
         )
 
     except GatewayProviderError as exc:
