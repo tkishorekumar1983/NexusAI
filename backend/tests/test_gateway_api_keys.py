@@ -4,6 +4,9 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from fastapi import HTTPException
 from fastapi.security import HTTPAuthorizationCredentials
+from fastapi.testclient import TestClient
+from app.main import app
+from app.gateway import router as gateway_router
 
 from app.gateway import authentication
 from app.gateway.store import SQLiteGatewayStore
@@ -169,3 +172,81 @@ def test_missing_credentials_are_rejected(gateway_store):
         authentication.get_gateway_identity(None)
 
     assert exc.value.status_code == 401
+
+
+
+def test_api_key_rpm_limit_returns_http_429(
+    gateway_store,
+    monkeypatch,
+):
+    created = create_test_team(
+        gateway_store,
+        rpm=1,
+    )
+
+    monkeypatch.setattr(
+        gateway_router,
+        "sqlite_gateway_store",
+        gateway_store,
+    )
+
+    async def fake_execute_with_failover(**kwargs):
+        return {
+            "model": "llama3.2:3b",
+            "content": "NexusAI HTTP RPM test passed.",
+            "provider": "ollama",
+            "latency_ms": 10,
+            "prompt_tokens": 10,
+            "completion_tokens": 8,
+            "total_tokens": 18,
+            "fallback_used": False,
+            "attempted_providers": ["ollama"],
+        }
+
+    monkeypatch.setattr(
+        gateway_router,
+        "execute_with_failover",
+        fake_execute_with_failover,
+    )
+
+    headers = {
+        "Authorization": f"Bearer {created['api_key']}",
+        "Content-Type": "application/json",
+    }
+
+    payload = {
+        "model": "ollama:llama3.2:3b",
+        "messages": [
+            {
+                "role": "user",
+                "content": "Verify the RPM limit.",
+            }
+        ],
+        "stream": False,
+    }
+
+    with TestClient(app) as client:
+        first_response = client.post(
+            "/v1/chat/completions",
+            headers=headers,
+            json=payload,
+        )
+
+        second_response = client.post(
+            "/v1/chat/completions",
+            headers=headers,
+            json=payload,
+        )
+
+    assert first_response.status_code == 200
+    assert (
+        first_response.json()["choices"][0]["message"]["content"]
+        == "NexusAI HTTP RPM test passed."
+    )
+
+    assert second_response.status_code == 429
+    assert second_response.headers.get("Retry-After") is not None
+
+    error = second_response.json()["detail"]
+    assert error["error"] == "rate_limit_exceeded"
+    assert error["retry_after_seconds"] > 0

@@ -115,6 +115,22 @@ class SQLiteGatewayStore:
                 ON gateway_api_keys(key_hash)
             """)
 
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS gateway_request_events (
+                    event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    team_id TEXT NOT NULL,
+                    requested_at REAL NOT NULL,
+                    FOREIGN KEY (team_id)
+                        REFERENCES gateway_teams(team_id)
+                        ON DELETE CASCADE
+                )
+            """)
+
+            connection.execute("""
+                CREATE INDEX IF NOT EXISTS idx_gateway_request_events_team_time
+                ON gateway_request_events(team_id, requested_at)
+            """)
+
     @staticmethod
     def _validate_team_settings(
         name: str,
@@ -407,6 +423,86 @@ class SQLiteGatewayStore:
                 row["blocked_topics_json"]
             ),
         }
+
+    def consume_request_slot(
+        self,
+        team_id: str,
+        rpm_limit: int,
+        window_seconds: int = 60,
+        now: float | None = None,
+    ) -> tuple[bool, int]:
+        """Atomically enforce a team's rolling request-per-minute limit."""
+
+        if not isinstance(team_id, str) or not team_id.strip():
+            raise ValueError("A valid team ID is required.")
+
+        if (
+            isinstance(rpm_limit, bool)
+            or not isinstance(rpm_limit, int)
+            or rpm_limit < 1
+        ):
+            raise ValueError("RPM limit must be a positive integer.")
+
+        if (
+            isinstance(window_seconds, bool)
+            or not isinstance(window_seconds, int)
+            or window_seconds < 1
+        ):
+            raise ValueError("Window must be a positive integer.")
+
+        current_time = utc_now().timestamp() if now is None else float(now)
+
+        if not math.isfinite(current_time):
+            raise ValueError("Request timestamp must be finite.")
+
+        cutoff = current_time - window_seconds
+
+        with self._connect() as connection:
+            # Serialize concurrent quota checks across SQLite connections.
+            connection.execute("BEGIN IMMEDIATE")
+
+            connection.execute(
+                """
+                DELETE FROM gateway_request_events
+                WHERE team_id = ?
+                  AND requested_at <= ?
+                """,
+                (team_id, cutoff),
+            )
+
+            row = connection.execute(
+                """
+                SELECT COUNT(*) AS request_count,
+                       MIN(requested_at) AS oldest_request
+                FROM gateway_request_events
+                WHERE team_id = ?
+                  AND requested_at > ?
+                """,
+                (team_id, cutoff),
+            ).fetchone()
+
+            if row["request_count"] >= rpm_limit:
+                oldest_request = row["oldest_request"]
+                retry_after = max(
+                    1,
+                    math.ceil(
+                        window_seconds - (current_time - oldest_request)
+                    ),
+                )
+                return False, retry_after
+
+            connection.execute(
+                """
+                INSERT INTO gateway_request_events (
+                    team_id,
+                    requested_at
+                )
+                VALUES (?, ?)
+                """,
+                (team_id, current_time),
+            )
+
+            return True, 0
 
     def revoke_api_key(self, key_id: str, team_id: str) -> bool:
         """Revoke a key belonging to the specified team."""

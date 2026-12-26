@@ -13,6 +13,7 @@ from app.gateway.providers import (
     GatewayProviderError,
 )
 from app.gateway.resilience import provider_circuit_breaker
+from app.gateway.store import sqlite_gateway_store
 
 
 router = APIRouter(
@@ -252,6 +253,26 @@ async def create_chat_completion(
     ]
 
     max_tokens = request.max_tokens or 1024
+
+    if current_user.get("auth_type") == "api_key":
+        allowed, retry_after = (
+            sqlite_gateway_store.consume_request_slot(
+                team_id=current_user["team_id"],
+                rpm_limit=current_user["rpm_limit"],
+            )
+        )
+
+        if not allowed:
+            raise HTTPException(
+                status_code=429,
+                detail={
+                    "error": "rate_limit_exceeded",
+                    "message": "Team request-per-minute limit exceeded.",
+                    "retry_after_seconds": retry_after,
+                },
+                headers={"Retry-After": str(retry_after)},
+            )
+
     started = time.perf_counter()
 
     try:
