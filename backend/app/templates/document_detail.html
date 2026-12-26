@@ -1,0 +1,105 @@
+
+{% extends "base.html" %}
+
+{% block content %}
+<div class="container-fluid py-3">
+
+    <!-- Page heading -->
+    <div class="d-flex justify-content-between align-items-center flex-wrap gap-3 mb-4">
+        <div>
+            <h2 class="mb-1">{{ document.filename }}</h2>
+            <p class="text-muted mb-0">Document details and audit history</p>
+        </div>
+        <a href="/workspace/documents" class="btn btn-outline-secondary">
+            <i class="bi bi-arrow-left"></i> Back to Documents
+        </a>
+    </div>
+
+    <!-- Document information -->
+    <div class="card shadow-sm mb-4">
+        <div class="card-header">
+            <h5 class="mb-0">Document Information</h5>
+        </div>
+        <div class="card-body">
+            <div class="row g-3">
+                <div class="col-md-4">
+                    <strong>File type</strong>
+                    <p>{{ document.file_type }}</p>
+                </div>
+                <div class="col-md-4">
+                    <strong>Pages</strong>
+                    <p>{{ document.page_count }}</p>
+                </div>
+                <div class="col-md-4">
+                    <strong>Chunks</strong>
+                    <p>{{ document.chunk_count }}</p>
+                </div>
+                <div class="col-md-4">
+                    <strong>Characters</strong>
+                    <p>{{ document.char_count }}</p>
+                </div>
+                <div class="col-12">
+                    <strong>Document SHA-256</strong>
+                    <p class="text-break">{{ document.document_hash }}</p>
+                </div>
+            </div>
+
+            <a
+                href="/workspace/documents/view/{{ document.document_hash }}/download"
+                class="btn btn-primary"
+                >
+                Download Original
+            </a>
+        </div>
+    </div>
+
+    <!-- Document content -->
+    <div class="card shadow-sm mb-4">
+        <div class="card-header">
+            <h5 class="mb-0">Document Content</h5>
+        </div>
+        <div class="card-body">
+            {% for chunk in chunks %}
+            <div class="border rounded p-3 mb-3">
+                <div class="d-flex justify-content-between flex-wrap gap-2 mb-2">
+                    <strong>Chunk {{ chunk.chunk_index }}</strong>
+                    <small class="text-muted">
+                        {{ chunk.start_char }}–{{ chunk.end_char }}
+                    </small>
+                </div>
+                <div class="text-break" style="white-space: pre-wrap;">{{ chunk.text }}</div>
+            </div>
+            {% else %}
+            <p class="text-muted mb-0">No document chunks available.</p>
+            {% endfor %}
+        </div>
+    </div>
+
+    <!-- Audit history -->
+    <div class="card shadow-sm">
+        <div class="card-header">
+            <h5 class="mb-0">Audit History</h5>
+        </div>
+        <div class="card-body">
+            {% for event in audit_events %}
+            <div class="border-bottom py-3">
+                <strong>{{ event.action }}</strong>
+                <div class="text-muted small">
+                    Actor: {{ event.actor_user_id }}
+                </div>
+                <div class="text-muted small">
+                    {{ event.created_at }}
+                </div>
+
+                {% if event.details %}
+                <pre class="small mt-2 mb-0 text-break">{{ event.details | tojson(indent=2) }}</pre>
+                {% endif %}
+            </div>
+            {% else %}
+            <p class="text-muted mb-0">No audit events recorded.</p>
+            {% endfor %}
+        </div>
+    </div>
+
+</div>
+{% endblock %}

@@ -1,0 +1,135 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Dashboard | Enterprise AI Platform</title>
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
+    <link href="/static/css/app.css" rel="stylesheet">
+</head>
+<body>
+    <div class="app-shell">
+        <aside class="sidebar">
+            <a href="/dashboard" class="sidebar-brand">
+                <span class="brand-mark">EA</span>
+                <span>Enterprise AI</span>
+            </a>
+
+            <div class="sidebar-section">WORKSPACE</div>
+
+            <nav class="sidebar-nav">
+                <a class="nav-link active" href="/dashboard">Dashboard</a>
+                <a class="nav-link" href="/knowledge-bases">Knowledge Bases</a>
+                <a class="nav-link" href="/workspace/documents">Documents</a>
+                <a class="nav-link" href="/assistant">AI Assistant</a>
+                <a class="nav-link" href="/workflows">Workflows</a>
+
+                {% if user.role == "admin" %}
+                <div class="sidebar-section mt-4">ADMINISTRATION</div>
+                <a class="nav-link" href="/users">User Management</a>
+                <a class="nav-link" href="/monitoring">Monitoring</a>
+                {% endif %}
+            </nav>
+
+            <div class="sidebar-bottom">
+                <div class="small text-secondary">SIGNED IN AS</div>
+                <div class="user-email">{{ user.email }}</div>
+                <span class="role-label">{{ user.role|upper }}</span>
+
+                <form method="post" action="/logout" class="mt-3">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                    <button type="submit" class="btn btn-outline-light btn-sm w-100">
+                        Sign out
+                    </button>
+                </form>
+            </div>
+        </aside>
+
+        <main class="main-content">
+            <header class="topbar">
+                <div>
+                    <div class="small text-secondary">WORKSPACE / OVERVIEW</div>
+                    <h1 class="page-title">Dashboard</h1>
+                </div>
+                <div class="account-chip">{{ user.email }}</div>
+            </header>
+
+            <section class="welcome-panel">
+                <div>
+                    <p class="eyebrow">ENTERPRISE AI WORKSPACE</p>
+                    <h2>Knowledge meets intelligence.</h2>
+                    <p>
+                        Manage enterprise knowledge, interact with AI,
+                        and coordinate intelligent workflows.
+                    </p>
+                </div>
+            </section>
+
+            <section class="row g-3 mt-2">
+                <div class="col-md-6 col-xl-3">
+                    <div class="metric-card">
+                        <div class="metric-label">Knowledge Bases</div>
+                        <div class="metric-value">—</div>
+                        <div class="metric-note">Knowledge-base module pending</div>
+                    </div>
+                </div>
+
+                <div class="col-md-6 col-xl-3">
+                    <div class="metric-card">
+                        <div class="metric-label">Accessible Documents</div>
+                        <div class="metric-value">{{ document_count }}</div>
+                        <div class="metric-note">Documents available to your account</div>
+                    </div>
+                </div>
+
+                <div class="col-md-6 col-xl-3">
+                    <div class="metric-card">
+                        <div class="metric-label">Ollama Connection</div>
+                        <div class="metric-value">{{ ollama_status }}</div>
+                        <div class="metric-note">{{ model_count }} installed model(s)</div>
+                    </div>
+                </div>
+
+                <div class="col-md-6 col-xl-3">
+                    <div class="metric-card">
+                        <div class="metric-label">Workflows</div>
+                        <div class="metric-value">—</div>
+                        <div class="metric-note">Workflow engine pending</div>
+                    </div>
+                </div>
+            </section>
+
+            <section class="content-panel mt-4">
+                <h3>Installed AI models</h3>
+                {% if models %}
+                <div class="row g-2 mt-2">
+                    {% for model in models %}
+                    <div class="col-md-6 col-xl-4">
+                        <div class="border rounded p-3">
+                            <strong>{{ model.name }}</strong>
+                            <div class="small text-secondary mt-1">
+                                Installed in Ollama
+                            </div>
+                        </div>
+                    </div>
+                    {% endfor %}
+                </div>
+                {% else %}
+                <p class="text-secondary mb-0">
+                    No models available, or Ollama is currently unavailable.
+                </p>
+                {% endif %}
+            </section>
+
+            <section class="content-panel mt-4">
+                <h3>Platform workspace</h3>
+                <p class="text-secondary mb-0">
+                    This is the initial interface foundation. The dashboard
+                    metrics and navigation modules will be connected to their
+                    respective backend services during platform development.
+                </p>
+            </section>
+        </main>
+    </div>
+</body>
+</html>

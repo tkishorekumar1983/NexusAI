@@ -1,3 +1,4 @@
+from pathlib import Path
 import hashlib
 from contextlib import asynccontextmanager
 import re
@@ -14,6 +15,7 @@ from fastapi import (
 )
 from fastapi.responses import FileResponse
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 
 from app.auth import dependencies as auth_dependencies
 from app.auth.dependencies import get_current_user, require_admin
@@ -51,6 +53,8 @@ from app.core.logging import configure_logging, logger
 from app.services.ollama_service import ollama_service
 from app.ingestion.service import document_ingestion_service
 from app.rag.search_service import document_search_service
+from app.web import router as web_router
+
 from app.ingestion.document_loader import (
     DocumentLoadError,
     MAX_FILE_SIZE_BYTES,
@@ -77,6 +81,21 @@ app = FastAPI(
     version="1.0.0",
     lifespan=lifespan,
 )
+
+
+# --------------------------------------------------
+# WEB INTERFACE
+# --------------------------------------------------
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+app.mount(
+    "/static",
+    StaticFiles(directory=str(STATIC_DIR)),
+    name="static",
+)
+
+app.include_router(web_router)
 
 
 app.add_middleware(

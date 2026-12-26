@@ -41,37 +41,6 @@ UPLOADS_DIR = Path(
         str(PROJECT_ROOT / "backend" / "storage" / "uploads")
     )
 )
-JWT_SECRET_KEY = os.getenv("JWT_SECRET_KEY", "")
-
-JWT_ALGORITHM = os.getenv(
-    "JWT_ALGORITHM",
-    "HS256"
-)
-
-ACCESS_TOKEN_EXPIRE_MINUTES = int(
-    os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "30")
-)
-
-if not JWT_SECRET_KEY:
-    raise RuntimeError(
-        "JWT_SECRET_KEY is missing. Configure it in the project .env file."
-    )
-
-if len(JWT_SECRET_KEY) < 32:
-    raise RuntimeError(
-        "JWT_SECRET_KEY must contain at least 32 characters."
-    )
-
-if JWT_ALGORITHM != "HS256":
-    raise RuntimeError(
-        "Only HS256 is currently supported."
-    )
-
-if ACCESS_TOKEN_EXPIRE_MINUTES < 1:
-    raise RuntimeError(
-        "ACCESS_TOKEN_EXPIRE_MINUTES must be at least 1."
-    )
-# JWT Authentication Configuration
 
 JWT_SECRET_KEY = os.getenv("JWT_SECRET_KEY", "")
 
@@ -103,3 +72,9 @@ if ACCESS_TOKEN_EXPIRE_MINUTES < 1:
     raise RuntimeError(
         "ACCESS_TOKEN_EXPIRE_MINUTES must be at least 1."
     )
+
+
+WEB_COOKIE_SECURE = os.getenv(
+    "WEB_COOKIE_SECURE",
+    "false"
+).strip().lower() in {"1", "true", "yes", "on"}

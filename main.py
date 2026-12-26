@@ -1,68 +1,394 @@
+import re
+import time
 
-from fastapi import FastAPI
-from pydantic import BaseModel, Field
+import httpx
+from fastapi import (
+    Depends,
+    FastAPI,
+    File,
+    HTTPException,
+    Query,
+    UploadFile,
+    status,
+)
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 
-# Create FastAPI application
+from app.auth.dependencies import get_current_user
+from app.auth.security import create_access_token, verify_password
+from app.auth.store import sqlite_user_store
+from app.core.config import (
+    ACCESS_TOKEN_EXPIRE_MINUTES,
+    APP_NAME,
+    DEFAULT_MODEL,
+    MAX_GENERATION_TOKENS,
+)
+from app.core.logging import configure_logging, logger
+from app.ingestion.document_loader import DocumentLoadError, MAX_FILE_SIZE_BYTES
+from app.ingestion.service import document_ingestion_service
+from app.rag.search_service import document_search_service
+from app.schemas.auth import LoginRequest, TokenResponse, UserResponse
+from app.schemas.chat import AskRequest, AskResponse
+from app.schemas.documents import DocumentSearchRequest
+from app.services.ollama_service import ollama_service
+
+
+configure_logging()
+
 app = FastAPI(
-    title="Enterprise AI Platform",
-    description="AI Knowledge and Workflow Automation Platform",
-    version="1.0.0"
+    title=APP_NAME,
+    description="Enterprise AI Knowledge and Agent Platform API",
+    version="1.0.0",
 )
 
-# Request validation model
-class QuestionRequest(BaseModel):
-    question: str = Field(
-        ...,
-        min_length=5,
-        max_length=500,
-        description="Enter a question between 5 and 500 characters"
+
+@app.on_event("startup")
+async def initialize_authentication():
+    """Initialize authentication storage during application startup."""
+    sqlite_user_store.initialize()
+    logger.info("Authentication database initialized")
+
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:3000"],
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "DELETE"],
+    allow_headers=["*"],
+)
+
+
+@app.post("/auth/login", response_model=TokenResponse)
+async def login(request: LoginRequest):
+    """Authenticate a user and issue an access token."""
+    user = sqlite_user_store.get_user_by_email(str(request.email))
+
+    if (
+        user is None
+        or not user["is_active"]
+        or not verify_password(request.password, user["password_hash"])
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Incorrect email or password.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    access_token = create_access_token(
+        subject=user["user_id"],
+        role=user["role"],
     )
 
-# Home API
-@app.get("/")
-def home():
-    return {
-        "message": "Enterprise AI Platform is running!",
-        "status": "success"
-    }
-
-# Health check API
-@app.get("/health")
-def health_check():
-    return {
-        "status": "healthy",
-        "service": "AI Backend"
-    }
-
-# Request validation model
-class QuestionRequest(BaseModel):
-    question: str = Field(
-        ...,
-        min_length=5,
-        max_length=500,
-        description="Enter a question between 5 and 500 characters"
+    return TokenResponse(
+        access_token=access_token,
+        token_type="bearer",
+        expires_in=ACCESS_TOKEN_EXPIRE_MINUTES * 60,
     )
 
 
-# Home API
+@app.get("/auth/me", response_model=UserResponse)
+async def get_me(current_user: dict = Depends(get_current_user)):
+    """Return the authenticated user's profile."""
+    user = sqlite_user_store.get_user_by_id(current_user["user_id"])
+
+    if user is None or not user["is_active"]:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="User account not found or inactive.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    return UserResponse(
+        user_id=user["user_id"],
+        email=user["email"],
+        role=user["role"],
+        is_active=bool(user["is_active"]),
+        created_at=user["created_at"],
+    )
+
+
+metrics = {
+    "total_requests": 0,
+    "successful_requests": 0,
+    "failed_requests": 0,
+}
+
+
 @app.get("/")
-def home():
+async def home():
     return {
-        "message": "Enterprise AI Platform is running!",
-        "status": "success"
+        "service": APP_NAME,
+        "status": "running",
+        "version": "1.0.0",
     }
-# Health check API
+
+
 @app.get("/health")
-def health_check():
+async def health():
     return {
         "status": "healthy",
-        "service": "AI Backend"
+        "service": "enterprise-ai-backend",
     }
-# Question submission API
-@app.post("/ask")
-def ask_question(request: QuestionRequest):
+
+
+@app.get("/health/ollama")
+async def ollama_health():
+    try:
+        models = await ollama_service.list_models()
+        return {
+            "status": "connected",
+            "model_count": len(models),
+            "ollama_url": "configured",
+        }
+    except (httpx.HTTPError, ValueError) as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Ollama unavailable: {str(exc)}",
+        ) from exc
+
+
+@app.get("/models")
+async def get_models():
+    try:
+        models = await ollama_service.list_models()
+        return {
+            "count": len(models),
+            "default_model": DEFAULT_MODEL,
+            "models": [
+                {
+                    "name": item.get("name"),
+                    "size": item.get("size"),
+                    "modified_at": item.get("modified_at"),
+                }
+                for item in models
+            ],
+        }
+    except (httpx.HTTPError, ValueError) as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Unable to retrieve models: {str(exc)}",
+        ) from exc
+
+
+@app.post("/ask", response_model=AskResponse)
+async def ask_question(request: AskRequest):
+    metrics["total_requests"] += 1
+    model = request.model or DEFAULT_MODEL
+    max_tokens = min(request.max_tokens, MAX_GENERATION_TOKENS)
+
+    try:
+        available_models = await ollama_service.list_models()
+        installed = {item.get("name") for item in available_models}
+
+        if model not in installed:
+            metrics["failed_requests"] += 1
+            raise HTTPException(
+                status_code=400,
+                detail=f"Model '{model}' is not installed in Ollama.",
+            )
+
+        result = await ollama_service.generate(
+            question=request.question,
+            model=model,
+            max_tokens=max_tokens,
+        )
+        response_text = (result.get("response") or "").strip()
+
+        if not response_text:
+            metrics["failed_requests"] += 1
+            logger.error("Ollama returned an empty response | model=%s", model)
+            raise HTTPException(
+                status_code=502,
+                detail="Ollama returned an empty response.",
+            )
+
+        metrics["successful_requests"] += 1
+        logger.info(
+            "Inference completed | model=%s | latency_ms=%s",
+            model,
+            result["latency_ms"],
+        )
+
+        return AskResponse(
+            model=result["model"],
+            question=request.question,
+            response=response_text,
+            latency_ms=result["latency_ms"],
+            prompt_tokens=result["prompt_tokens"],
+            completion_tokens=result["completion_tokens"],
+            tokens_per_second=result["tokens_per_second"],
+        )
+    except HTTPException:
+        raise
+    except httpx.HTTPError as exc:
+        metrics["failed_requests"] += 1
+        logger.exception("Ollama inference failed")
+        raise HTTPException(
+            status_code=502,
+            detail=f"Ollama request failed: {str(exc)}",
+        ) from exc
+
+
+def validate_document_hash(document_hash: str) -> str:
+    """Validate a SHA-256 document identifier."""
+    if not re.fullmatch(r"[a-fA-F0-9]{64}", document_hash or ""):
+        raise HTTPException(status_code=400, detail="Invalid document hash.")
+    return document_hash.lower()
+
+
+@app.get("/documents")
+async def list_documents(
+    limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+):
+    """List document metadata with pagination."""
     return {
-        "received_question": request.question,
-        "message": "Your question was received successfully!",
-        "status": "success"
+        "status": "success",
+        "total": document_ingestion_service.store.count_documents(),
+        "limit": limit,
+        "offset": offset,
+        "documents": document_ingestion_service.store.list_documents(
+            limit=limit,
+            offset=offset,
+        ),
     }
+
+
+@app.get("/documents/{document_hash}")
+async def get_document(document_hash: str):
+    """Return a document and its extracted chunks."""
+    safe_hash = validate_document_hash(document_hash)
+    result = document_ingestion_service.store.get_document(safe_hash)
+    if result is None:
+        raise HTTPException(status_code=404, detail="Document not found.")
+    return {"document": result["metadata"], "chunks": result["chunks"]}
+
+
+@app.get("/documents/{document_hash}/download")
+async def download_document(document_hash: str):
+    """Download the securely stored original document."""
+    safe_hash = validate_document_hash(document_hash)
+    result = document_ingestion_service.store.get_document(safe_hash)
+    if result is None:
+        raise HTTPException(status_code=404, detail="Document not found.")
+
+    file_store = document_ingestion_service.file_store
+    if file_store is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Original document storage is unavailable.",
+        )
+
+    metadata = result["metadata"]
+    try:
+        file_path = file_store.get_path(safe_hash, metadata["file_type"])
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    if file_path is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Original document file not found.",
+        )
+
+    return FileResponse(
+        path=file_path,
+        filename=metadata["filename"],
+        media_type="application/octet-stream",
+    )
+
+
+@app.delete("/documents/{document_hash}")
+async def delete_document(
+    document_hash: str,
+    confirm: bool = Query(default=False),
+):
+    """Delete a document only after explicit confirmation."""
+    safe_hash = validate_document_hash(document_hash)
+
+    if not confirm:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "Deletion requires explicit confirmation. "
+                "Repeat the request with confirm=true to proceed."
+            ),
+        )
+
+    existing = document_ingestion_service.store.get_document(safe_hash)
+    if existing is None:
+        raise HTTPException(status_code=404, detail="Document not found.")
+
+    metadata = existing["metadata"]
+    deleted = document_ingestion_service.store.delete_document(safe_hash)
+    if deleted is None:
+        raise HTTPException(status_code=404, detail="Document not found.")
+
+    file_store = document_ingestion_service.file_store
+    file_deleted = False
+    if file_store is not None:
+        try:
+            file_deleted = file_store.delete(safe_hash, metadata["file_type"])
+        except OSError:
+            logger.exception(
+                "Document database record deleted, but original file removal failed | hash=%s",
+                safe_hash,
+            )
+            raise HTTPException(
+                status_code=500,
+                detail=(
+                    "Document metadata was deleted, but original file cleanup failed. "
+                    "The stored file may require manual cleanup."
+                ),
+            ) from None
+
+    return {
+        "status": "deleted",
+        "document_hash": safe_hash,
+        "original_file_deleted": file_deleted,
+    }
+
+
+@app.post("/documents/ingest")
+async def ingest_document(file: UploadFile = File(...)):
+    """Extract and chunk an uploaded PDF, TXT or Markdown document."""
+    try:
+        content = await file.read(MAX_FILE_SIZE_BYTES + 1)
+        if len(content) > MAX_FILE_SIZE_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail="Document exceeds the 5 MB upload limit.",
+            )
+
+        result = document_ingestion_service.ingest(
+            filename=file.filename or "",
+            content=content,
+        )
+        return {"status": "processed", **result}
+    except DocumentLoadError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    finally:
+        await file.close()
+
+
+@app.post("/documents/search")
+async def search_documents(request: DocumentSearchRequest):
+    """Search ingested documents and return relevant text chunks."""
+    try:
+        results = document_search_service.search(
+            query=request.query,
+            top_k=request.top_k,
+        )
+        return {
+            "status": "success",
+            "query": request.query,
+            "result_count": len(results),
+            "results": results,
+        }
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/metrics")
+async def get_metrics():
+    return {"application": APP_NAME, **metrics}

@@ -17,16 +17,16 @@ class SQLiteUserStore:
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
-        """Open and reliably close a SQLite database connection."""
+        """Manage SQLite connection, transactions and cleanup."""
 
         connection = sqlite3.connect(
-            self.database_path,
-            timeout=5,
+            str(self.database_path),
+            timeout=10,
         )
         connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA foreign_keys = ON")
 
         try:
-            connection.execute("PRAGMA foreign_keys = ON")
             yield connection
             connection.commit()
         except Exception:
@@ -90,6 +90,7 @@ class SQLiteUserStore:
             raise ValueError("Role must be admin or user.")
 
         normalized_email = self._validate_email(email)
+        normalized_user_id = user_id.strip()
 
         with self._connect() as connection:
             try:
@@ -101,7 +102,7 @@ class SQLiteUserStore:
                         role
                     ) VALUES (?, ?, ?, ?)
                 """, (
-                    user_id.strip(),
+                    normalized_user_id,
                     normalized_email,
                     password_hash,
                     role,
@@ -116,7 +117,7 @@ class SQLiteUserStore:
                 SELECT user_id, email, role, is_active, created_at
                 FROM users
                 WHERE user_id = ?
-            """, (user_id.strip(),)).fetchone()
+            """, (normalized_user_id,)).fetchone()
 
         return dict(row)
 
@@ -161,7 +162,6 @@ class SQLiteUserStore:
 
         return [dict(row) for row in rows]
 
-
     def update_role(self, user_id: str, role: str) -> bool:
         if role not in {"admin", "user"}:
             raise ValueError("Role must be admin or user.")
@@ -204,8 +204,6 @@ class SQLiteUserStore:
 
         return True
 
-
-
     def set_active(self, user_id: str, is_active: bool) -> bool:
         if not isinstance(is_active, bool):
             raise ValueError("Account status must be boolean.")
@@ -247,7 +245,6 @@ class SQLiteUserStore:
             """, (int(is_active), user_id))
 
         return True
-
 
 
 # Shared application user-store instance

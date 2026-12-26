@@ -12,3 +12,25 @@ backend/storage/*.sqlite
 backend/storage/*.sqlite3
 backend/storage/uploads/*
 !backend/storage/uploads/.gitkeep
+
+# NexusAI local development exclusions
+.vscode/
+backups/
+venv/
+.venv/
+.pytest_cache/
+__pycache__/
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+
+# Database files
+*.db
+*.sqlite
+*.sqlite3
+
+# Python generated files
+*.pyc
+*.pyo
