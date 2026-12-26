@@ -1,8 +1,9 @@
-﻿
+
 import pytest
 
 from app.main import app
 from app.auth.dependencies import get_current_user, require_admin
+from app.gateway.authentication import get_gateway_identity
 
 
 @pytest.fixture(autouse=True)
@@ -10,7 +11,10 @@ def override_authentication_for_api_tests(request):
     """Provide test-only authentication for ordinary API tests."""
 
     # Dedicated security tests must exercise real authentication.
-    if request.node.path.name == "test_auth_security.py":
+    if request.node.path.name in {
+        "test_auth_security.py",
+        "test_gateway_api_keys.py",
+    }:
         yield
         return
 
@@ -31,6 +35,7 @@ def override_authentication_for_api_tests(request):
     }
 
     app.dependency_overrides[get_current_user] = lambda: test_user
+    app.dependency_overrides[get_gateway_identity] = lambda: test_user
     app.dependency_overrides[require_admin] = lambda: test_admin
 
     try:

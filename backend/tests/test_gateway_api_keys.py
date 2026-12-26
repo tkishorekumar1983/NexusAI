@@ -1,0 +1,171 @@
+﻿import sqlite3
+from datetime import datetime, timedelta, timezone
+
+import pytest
+from fastapi import HTTPException
+from fastapi.security import HTTPAuthorizationCredentials
+
+from app.gateway import authentication
+from app.gateway.store import SQLiteGatewayStore
+
+
+@pytest.fixture
+def gateway_store(tmp_path, monkeypatch):
+    store = SQLiteGatewayStore(
+        tmp_path / "gateway_auth_test.db"
+    )
+    store.initialize()
+
+    monkeypatch.setattr(
+        authentication,
+        "sqlite_gateway_store",
+        store,
+    )
+
+    return store
+
+
+def bearer_credentials(token):
+    return HTTPAuthorizationCredentials(
+        scheme="Bearer",
+        credentials=token,
+    )
+
+
+def create_test_team(store, **overrides):
+    settings = {
+        "name": "NexusAI Security Test Team",
+        "rpm": 60,
+        "budget_inr": 1000,
+        "routing_policy": "balanced",
+        "blocked_topics": [],
+    }
+    settings.update(overrides)
+
+    return store.create_team(**settings)
+
+
+def test_valid_api_key_is_authenticated(gateway_store):
+    created = create_test_team(gateway_store)
+
+    identity = authentication.get_gateway_identity(
+        bearer_credentials(created["api_key"])
+    )
+
+    assert identity["auth_type"] == "api_key"
+    assert identity["team_id"] == created["team"]["team_id"]
+    assert identity["rpm_limit"] == 60
+    assert identity["routing_policy"] == "balanced"
+
+
+def test_invalid_api_key_is_rejected(gateway_store):
+    credentials = bearer_credentials(
+        "nxs_live_this_is_not_a_valid_key"
+    )
+
+    with pytest.raises(HTTPException) as exc:
+        authentication.get_gateway_identity(credentials)
+
+    assert exc.value.status_code == 401
+
+
+def test_revoked_api_key_is_rejected(gateway_store):
+    created = create_test_team(gateway_store)
+
+    revoked = gateway_store.revoke_api_key(
+        key_id=created["key"]["key_id"],
+        team_id=created["team"]["team_id"],
+    )
+
+    assert revoked is True
+
+    with pytest.raises(HTTPException) as exc:
+        authentication.get_gateway_identity(
+            bearer_credentials(created["api_key"])
+        )
+
+    assert exc.value.status_code == 401
+
+
+def test_expired_api_key_is_rejected(gateway_store):
+    created = gateway_store.create_team(
+        name="NexusAI Expiry Test Team",
+        expires_in_days=1,
+    )
+
+    expired_at = (
+        datetime.now(timezone.utc) - timedelta(days=1)
+    ).isoformat()
+
+    with sqlite3.connect(
+        str(gateway_store.database_path)
+    ) as connection:
+        connection.execute(
+            """
+            UPDATE gateway_api_keys
+            SET expires_at = ?
+            WHERE key_id = ?
+            """,
+            (expired_at, created["key"]["key_id"]),
+        )
+
+    with pytest.raises(HTTPException) as exc:
+        authentication.get_gateway_identity(
+            bearer_credentials(created["api_key"])
+        )
+
+    assert exc.value.status_code == 401
+
+
+def test_inactive_team_api_key_is_rejected(gateway_store):
+    created = create_test_team(gateway_store)
+
+    with sqlite3.connect(
+        str(gateway_store.database_path)
+    ) as connection:
+        connection.execute(
+            """
+            UPDATE gateway_teams
+            SET is_active = 0
+            WHERE team_id = ?
+            """,
+            (created["team"]["team_id"],),
+        )
+
+    with pytest.raises(HTTPException) as exc:
+        authentication.get_gateway_identity(
+            bearer_credentials(created["api_key"])
+        )
+
+    assert exc.value.status_code == 401
+
+
+def test_existing_jwt_authentication_is_preserved(
+    gateway_store,
+    monkeypatch,
+):
+    expected_user = {
+        "user_id": "jwt-test-user",
+        "email": "jwt@example.test",
+        "role": "user",
+        "is_active": True,
+    }
+
+    monkeypatch.setattr(
+        authentication,
+        "get_current_user",
+        lambda credentials: expected_user,
+    )
+
+    identity = authentication.get_gateway_identity(
+        bearer_credentials("existing-jwt-token")
+    )
+
+    assert identity == expected_user
+
+
+def test_missing_credentials_are_rejected(gateway_store):
+    with pytest.raises(HTTPException) as exc:
+        authentication.get_gateway_identity(None)
+
+    assert exc.value.status_code == 401

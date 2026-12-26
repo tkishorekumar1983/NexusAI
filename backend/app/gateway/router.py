@@ -1,11 +1,11 @@
-﻿import asyncio
+import asyncio
 import os
 import time
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException
 
-from app.auth.dependencies import get_current_user
+from app.gateway.authentication import get_gateway_identity
 from app.core.config import DEFAULT_MODEL
 from app.gateway.schemas import ChatCompletionRequest
 from app.gateway.providers import (
@@ -225,7 +225,7 @@ async def execute_with_failover(
 @router.post("/chat/completions")
 async def create_chat_completion(
     request: ChatCompletionRequest,
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(get_gateway_identity),
 ):
 
     if request.stream:

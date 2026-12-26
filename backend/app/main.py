@@ -55,6 +55,8 @@ from app.ingestion.service import document_ingestion_service
 from app.rag.search_service import document_search_service
 from app.web import router as web_router
 from app.gateway.router import router as gateway_router
+from app.gateway import store as gateway_store
+from app.gateway.eval_router import router as eval_router
 
 from app.ingestion.document_loader import (
     DocumentLoadError,
@@ -70,6 +72,9 @@ async def lifespan(app: FastAPI):
 
     auth_dependencies.sqlite_user_store.initialize()
     logger.info("Authentication database initialized")
+
+    gateway_store.sqlite_gateway_store.initialize()
+    logger.info("NexusAI gateway database initialized")
 
     yield
 
@@ -98,6 +103,7 @@ app.mount(
 
 app.include_router(web_router)
 app.include_router(gateway_router)
+app.include_router(eval_router)
 
 
 app.add_middleware(
