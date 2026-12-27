@@ -251,3 +251,63 @@ def test_api_key_rpm_limit_returns_http_429(
     error = second_response.json()["detail"]
     assert error["error"] == "rate_limit_exceeded"
     assert error["retry_after_seconds"] > 0
+
+
+def test_team_cannot_revoke_another_teams_api_key(gateway_store):
+    team_a = create_test_team(
+        gateway_store,
+        name="Team A",
+    )
+    team_b = create_test_team(
+        gateway_store,
+        name="Team B",
+    )
+
+    revoked = gateway_store.revoke_api_key(
+        key_id=team_a["key"]["key_id"],
+        team_id=team_b["team"]["team_id"],
+    )
+
+    assert revoked is False
+
+    # Verify Team A's API key remains valid.
+    identity = authentication.get_gateway_identity(
+        bearer_credentials(team_a["api_key"])
+    )
+
+    assert identity["team_id"] == team_a["team"]["team_id"]
+
+
+def test_team_can_only_list_its_own_api_keys(gateway_store):
+    team_a = create_test_team(
+        gateway_store,
+        name="Team A",
+    )
+    team_b = create_test_team(
+        gateway_store,
+        name="Team B",
+    )
+
+    team_a_keys = gateway_store.list_api_keys(
+        team_a["team"]["team_id"]
+    )
+    team_b_keys = gateway_store.list_api_keys(
+        team_b["team"]["team_id"]
+    )
+
+    team_a_key_ids = {
+        item["key_id"] for item in team_a_keys
+    }
+    team_b_key_ids = {
+        item["key_id"] for item in team_b_keys
+    }
+
+    assert team_a["key"]["key_id"] in team_a_key_ids
+    assert team_b["key"]["key_id"] in team_b_key_ids
+
+    assert team_a_key_ids.isdisjoint(team_b_key_ids)
+
+    # Verify that API-key secrets and hashes are not exposed.
+    for item in team_a_keys + team_b_keys:
+        assert "api_key" not in item
+        assert "key_hash" not in item

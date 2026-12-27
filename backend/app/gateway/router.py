@@ -326,30 +326,30 @@ async def execute_with_failover(
     )
 
 
-def release_reservation_safely(reservation_id: str | None) -> None:
+def release_reservation_safely(reservation_id: str | None, team_id: str | None) -> None:
     """Release an active reservation without hiding the original error."""
 
-    if reservation_id is None:
+    if reservation_id is None or team_id is None:
         return
 
     try:
         sqlite_gateway_store.release_budget_reservation(
-            reservation_id
+            reservation_id, team_id
         )
     except Exception:
         # Leave the reservation held if release cannot be confirmed.
         pass
 
 
-def mark_unresolved_safely(reservation_id: str | None) -> None:
+def mark_unresolved_safely(reservation_id: str | None, team_id: str | None) -> None:
     """Retain a reservation when actual spend cannot be reconciled."""
 
-    if reservation_id is None:
+    if reservation_id is None or team_id is None:
         return
 
     try:
         sqlite_gateway_store.mark_budget_reservation_unresolved(
-            reservation_id
+            reservation_id, team_id
         )
     except Exception:
         # The original reserved row remains a budget hold.
@@ -534,7 +534,7 @@ async def _stream_chat_completion(
             break
 
     if selected is None:
-        release_reservation_safely(reservation_id)
+        release_reservation_safely(reservation_id, current_user.get("team_id"))
         if last_error:
             raise HTTPException(
                 status_code=last_error.status_code,
@@ -661,6 +661,7 @@ async def _stream_chat_completion(
 
                     sqlite_gateway_store.settle_budget_reservation(
                         reservation_id=reservation_id,
+                        team_id=current_user.get("team_id"),
                         provider=provider_name,
                         model=model,
                         prompt_tokens=prompt_tokens,
@@ -668,17 +669,17 @@ async def _stream_chat_completion(
                         cost_inr=cost,
                     )
                 except Exception:
-                    mark_unresolved_safely(reservation_id)
+                    mark_unresolved_safely(reservation_id, current_user.get("team_id"))
 
             yield "data: [DONE]\n\n"
 
         except asyncio.CancelledError:
-            mark_unresolved_safely(reservation_id)
+            mark_unresolved_safely(reservation_id, current_user.get("team_id"))
             raise
 
         except Exception:
             if budgeted:
-                mark_unresolved_safely(reservation_id)
+                mark_unresolved_safely(reservation_id, current_user.get("team_id"))
             provider_circuit_breaker.record_failure(provider_name)
             error = {
                 "error": {
@@ -690,7 +691,7 @@ async def _stream_chat_completion(
 
         finally:
             if not completed and budgeted:
-                mark_unresolved_safely(reservation_id)
+                mark_unresolved_safely(reservation_id, current_user.get("team_id"))
             try:
                 await provider_stream.aclose()
             except Exception:
@@ -884,7 +885,7 @@ async def create_chat_completion(
         )
 
     except GatewayProviderError as exc:
-        release_reservation_safely(reservation_id)
+        release_reservation_safely(reservation_id, current_user.get("team_id"))
 
         raise HTTPException(
             status_code=exc.status_code,
@@ -896,7 +897,7 @@ async def create_chat_completion(
         ) from exc
 
     except Exception as exc:
-        release_reservation_safely(reservation_id)
+        release_reservation_safely(reservation_id, current_user.get("team_id"))
 
         raise HTTPException(
             status_code=502,
@@ -913,7 +914,7 @@ async def create_chat_completion(
 
     except UsageUnavailableError as exc:
         if budgeted:
-            mark_unresolved_safely(reservation_id)
+            mark_unresolved_safely(reservation_id, current_user.get("team_id"))
 
             raise HTTPException(
                 status_code=502,
@@ -946,6 +947,7 @@ async def create_chat_completion(
 
             sqlite_gateway_store.settle_budget_reservation(
                 reservation_id=reservation_id,
+                team_id=current_user.get("team_id"),
                 provider=result["provider"],
                 model=result["model"],
                 prompt_tokens=usage.prompt_tokens,
@@ -954,7 +956,7 @@ async def create_chat_completion(
             )
 
         except Exception as exc:
-            mark_unresolved_safely(reservation_id)
+            mark_unresolved_safely(reservation_id, current_user.get("team_id"))
 
             raise HTTPException(
                 status_code=502,

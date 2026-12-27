@@ -717,13 +717,16 @@ class SQLiteGatewayStore:
     def settle_budget_reservation(
         self,
         reservation_id: str,
+        team_id: str,
         provider: str,
         model: str,
         prompt_tokens: int,
         completion_tokens: int,
         cost_inr: Decimal | str | int | float,
     ) -> dict[str, Any]:
-        """Atomically reconcile a reservation with actual provider usage."""
+        """Atomically reconcile a reservation owned by the specified team."""
+        if not isinstance(team_id, str) or not team_id.strip():
+            raise ValueError("A valid team ID is required.")
         if not isinstance(provider, str) or not provider.strip():
             raise ValueError("Provider is required.")
         if not isinstance(model, str) or not model.strip():
@@ -749,12 +752,13 @@ class SQLiteGatewayStore:
                 SELECT team_id, status
                 FROM gateway_budget_reservations
                 WHERE reservation_id = ?
+                  AND team_id = ?
                 """,
-                (reservation_id,),
+                (reservation_id, team_id),
             ).fetchone()
 
             if reservation is None:
-                raise ValueError("Budget reservation not found.")
+                raise ValueError("Budget reservation not found for team.")
 
             if reservation["status"] != "reserved":
                 raise ValueError(
@@ -797,9 +801,10 @@ class SQLiteGatewayStore:
                 SET status = 'reconciled',
                     updated_at = ?
                 WHERE reservation_id = ?
+                  AND team_id = ?
                   AND status = 'reserved'
                 """,
-                (now, reservation_id),
+                (now, reservation_id, team_id),
             )
 
         return {
@@ -814,8 +819,14 @@ class SQLiteGatewayStore:
             "cost_inr": str(actual_cost),
         }
 
-    def release_budget_reservation(self, reservation_id: str) -> bool:
-        """Release an active reservation after a failed provider request."""
+    def release_budget_reservation(
+        self,
+        reservation_id: str,
+        team_id: str,
+    ) -> bool:
+        """Release an active reservation owned by the specified team."""
+        if not isinstance(team_id, str) or not team_id.strip():
+            raise ValueError("A valid team ID is required.")
         with self._connect() as connection:
             cursor = connection.execute(
                 """
@@ -823,20 +834,25 @@ class SQLiteGatewayStore:
                 SET status = 'released',
                     updated_at = ?
                 WHERE reservation_id = ?
+                  AND team_id = ?
                   AND status = 'reserved'
                 """,
-                (utc_iso(), reservation_id),
+                (utc_iso(), reservation_id, team_id),
             )
             return cursor.rowcount == 1
 
     def mark_budget_reservation_unresolved(
         self,
         reservation_id: str,
+        team_id: str,
     ) -> bool:
         """
         Retain the reservation when a provider succeeded but reliable
         token usage was unavailable. It must not be silently released.
+        The reservation must belong to the specified team.
         """
+        if not isinstance(team_id, str) or not team_id.strip():
+            raise ValueError("A valid team ID is required.")
         with self._connect() as connection:
             cursor = connection.execute(
                 """
@@ -844,9 +860,10 @@ class SQLiteGatewayStore:
                 SET status = 'unresolved',
                     updated_at = ?
                 WHERE reservation_id = ?
+                  AND team_id = ?
                   AND status = 'reserved'
                 """,
-                (utc_iso(), reservation_id),
+                (utc_iso(), reservation_id, team_id),
             )
             return cursor.rowcount == 1
 
