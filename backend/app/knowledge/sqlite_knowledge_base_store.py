@@ -19,7 +19,7 @@ class SQLiteKnowledgeBaseStore:
         self.database_path = Path(database_path or DATABASE_PATH)
         self.database_path.parent.mkdir(parents=True, exist_ok=True)
 
-            @contextmanager
+    @contextmanager
     def _connect(self):
         connection = sqlite3.connect(
             str(self.database_path),

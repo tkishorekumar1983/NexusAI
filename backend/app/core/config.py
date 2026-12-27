@@ -78,3 +78,24 @@ WEB_COOKIE_SECURE = os.getenv(
     "WEB_COOKIE_SECURE",
     "false"
 ).strip().lower() in {"1", "true", "yes", "on"}
+
+# Database backend configuration
+DATABASE_BACKEND = os.getenv(
+    "DATABASE_BACKEND",
+    "sqlite"
+).strip().lower()
+
+DATABASE_URL = os.getenv(
+    "DATABASE_URL",
+    ""
+).strip()
+
+if DATABASE_BACKEND not in {"sqlite", "postgres"}:
+    raise RuntimeError(
+        "DATABASE_BACKEND must be sqlite or postgres."
+    )
+
+if DATABASE_BACKEND == "postgres" and not DATABASE_URL:
+    raise RuntimeError(
+        "DATABASE_URL is required when DATABASE_BACKEND=postgres."
+    )
