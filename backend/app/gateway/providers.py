@@ -92,9 +92,15 @@ async def _openai_compatible_request(
     parallel_tool_calls: bool | None = None,
 ) -> dict[str, Any]:
 
+    # Remove optional None values before sending provider requests.
+    normalized_messages = [
+        {key: value for key, value in message.items() if value is not None}
+        for message in messages
+    ]
+
     payload = {
         "model": model,
-        "messages": messages,
+        "messages": normalized_messages,
         "stream": False,
     }
 
