@@ -31,6 +31,7 @@ class ChatToolCall(BaseModel):
     id: str = Field(min_length=1, max_length=256)
     type: Literal["function"]
     function: ToolCallFunction
+    extra_content: dict[str, Any] | None = None
 
 
 class ChatMessage(BaseModel):
