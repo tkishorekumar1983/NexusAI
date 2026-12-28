@@ -1,4 +1,5 @@
 from pathlib import Path
+import os
 import hashlib
 from contextlib import asynccontextmanager
 import re
@@ -72,6 +73,43 @@ async def lifespan(app: FastAPI):
 
     auth_dependencies.sqlite_user_store.initialize()
     logger.info("Authentication database initialized")
+
+    bootstrap_email = os.getenv("BOOTSTRAP_ADMIN_EMAIL", "").strip().lower()
+    bootstrap_password = os.getenv("BOOTSTRAP_ADMIN_PASSWORD", "")
+
+    if bool(bootstrap_email) != bool(bootstrap_password):
+        raise RuntimeError(
+            "Both administrator bootstrap environment variables must be configured together."
+        )
+
+    if bootstrap_email and bootstrap_password:
+        existing_admin = auth_dependencies.sqlite_user_store.get_user_by_email(
+            bootstrap_email
+        )
+
+        if existing_admin is None:
+            auth_dependencies.sqlite_user_store.create_user(
+                user_id=str(uuid4()),
+                email=bootstrap_email,
+                password_hash=hash_password(bootstrap_password),
+                role="admin",
+            )
+            logger.info("Administrator account provisioned")
+
+        elif (
+            existing_admin["role"] != "admin"
+            or not existing_admin["is_active"]
+            or not verify_password(
+                bootstrap_password,
+                existing_admin["password_hash"],
+            )
+        ):
+            raise RuntimeError(
+                "Administrator bootstrap verification failed. "
+                "Check the configured account, role, status and password."
+            )
+        else:
+            logger.info("Existing administrator account verified")
 
     gateway_store.sqlite_gateway_store.initialize()
     logger.info("NexusAI gateway database initialized")
