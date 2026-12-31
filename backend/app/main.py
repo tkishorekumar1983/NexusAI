@@ -111,7 +111,7 @@ async def lifespan(app: FastAPI):
         else:
             logger.info("Existing administrator account verified")
 
-    gateway_store.sqlite_gateway_store.initialize()
+    gateway_store.gateway_store.initialize()
     logger.info("NexusAI gateway database initialized")
 
     yield

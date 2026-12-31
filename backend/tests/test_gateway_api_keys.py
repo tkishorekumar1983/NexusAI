@@ -21,7 +21,7 @@ def gateway_store(tmp_path, monkeypatch):
 
     monkeypatch.setattr(
         authentication,
-        "sqlite_gateway_store",
+        "gateway_store",
         store,
     )
 
@@ -183,6 +183,12 @@ def test_api_key_rpm_limit_returns_http_429(
         gateway_store,
         rpm=1,
         budget_inr=0,
+    )
+
+    monkeypatch.setattr(
+        gateway_router,
+        "gateway_store",
+        gateway_store,
     )
 
     monkeypatch.setattr(

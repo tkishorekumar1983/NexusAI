@@ -37,6 +37,13 @@ def make_test_environment(tmp_path, monkeypatch, budget_inr=100000):
 
     monkeypatch.setattr(
         gateway_router,
+        "gateway_store",
+        store,
+    )
+
+    # Keep both router references pointed at the isolated test database.
+    monkeypatch.setattr(
+        gateway_router,
         "sqlite_gateway_store",
         store,
     )

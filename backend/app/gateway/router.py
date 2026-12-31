@@ -35,9 +35,13 @@ from app.gateway.routing import (
 )
 from app.gateway.store import (
     BudgetExceededError,
-    sqlite_gateway_store,
+    gateway_store,
 )
 
+
+# Compatibility alias for existing isolated gateway tests.
+# Production uses the selected gateway store.
+sqlite_gateway_store = gateway_store
 
 router = APIRouter(
     prefix="/v1",

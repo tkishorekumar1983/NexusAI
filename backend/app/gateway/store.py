@@ -926,3 +926,13 @@ class SQLiteGatewayStore:
         }
 
 sqlite_gateway_store = SQLiteGatewayStore()
+
+
+# Select gateway storage from DATABASE_BACKEND. SQLite remains available.
+from app.core.config import DATABASE_BACKEND
+
+if DATABASE_BACKEND == "postgres":
+    from app.gateway.postgres_store import PostgresGatewayStore
+    gateway_store = PostgresGatewayStore()
+else:
+    gateway_store = sqlite_gateway_store

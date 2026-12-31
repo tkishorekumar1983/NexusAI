@@ -7,7 +7,7 @@ from fastapi.security import (
 from app.auth.dependencies import get_current_user
 from app.gateway.store import (
     API_KEY_PREFIX,
-    sqlite_gateway_store,
+    gateway_store,
 )
 
 
@@ -45,7 +45,7 @@ def get_gateway_identity(
 
     # NexusAI team API-key authentication.
     if token.startswith(API_KEY_PREFIX):
-        identity = sqlite_gateway_store.authenticate_api_key(token)
+        identity = gateway_store.authenticate_api_key(token)
 
         if identity is None:
             raise unauthorized

@@ -40,7 +40,7 @@ def routing_api(monkeypatch):
     )
 
     monkeypatch.setattr(
-        gateway_router.sqlite_gateway_store,
+        gateway_router.gateway_store,
         "consume_request_slot",
         lambda **kwargs: (True, 0),
     )
