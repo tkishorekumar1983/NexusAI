@@ -1,10 +1,7 @@
-﻿
+
 from typing import Any
 
-from app.rag.sqlite_document_store import (
-    SQLiteDocumentStore,
-    sqlite_document_store,
-)
+from app.rag.store import document_store
 from app.rag.retriever import DocumentRetriever, document_retriever
 
 
@@ -13,7 +10,7 @@ class DocumentSearchService:
 
     def __init__(
         self,
-        store: SQLiteDocumentStore = sqlite_document_store,
+        store: Any = document_store,
         retriever: DocumentRetriever = document_retriever,
     ):
         self.store = store

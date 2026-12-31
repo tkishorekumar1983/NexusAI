@@ -41,7 +41,7 @@ from app.core.config import (
 )
 
 from app.services.ollama_service import ollama_service
-from app.rag.sqlite_document_store import sqlite_document_store
+from app.rag.store import document_store as sqlite_document_store
 from app.ingestion.service import document_ingestion_service
 from app.ingestion.document_loader import (
     DocumentLoadError,
@@ -466,6 +466,17 @@ async def document_detail_page(
             "Document not found or access denied.",
             status_code=404,
         )
+
+    # Record document view only after successful access authorization.
+    sqlite_document_store.record_audit_event(
+        document_hash=document_hash,
+        actor_user_id=user["user_id"],
+        action="document.viewed",
+        details={
+            "filename": document_data["metadata"]["filename"],
+            "source": "browser",
+        },
+    )
 
     audit_events = sqlite_document_store.list_audit_events(
         document_hash=document_hash,

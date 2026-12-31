@@ -118,10 +118,11 @@ class SQLiteDocumentStore:
         owner_id: str | None = None,
     ) -> dict[str, Any]:
         """
-        Insert a new document or preserve an existing identical document.
+        Insert a new document and its ownership record.
 
-        Re-uploading the same content must not delete existing access grants
-        or grant ownership to another user.
+        A document.uploaded audit event is inserted in the same transaction
+        when a new document has an identified owner.
+        Duplicate uploads preserve existing ownership and audit history.
         """
 
         if not document_hash:
@@ -181,12 +182,10 @@ class SQLiteDocumentStore:
                 duplicate = False
 
             else:
-                # Same hash means the content is already stored.
-                # Preserve original metadata, chunks and access grants.
                 stored_chunk_count = int(existing["chunk_count"])
                 duplicate = True
 
-            # Assign ownership only when the document is newly created.
+            # Assign ownership and audit only newly created owned documents.
             if owner_id and existing is None:
                 connection.execute("""
                     INSERT INTO document_access (
@@ -197,6 +196,41 @@ class SQLiteDocumentStore:
                     ON CONFLICT(document_hash, user_id)
                     DO NOTHING
                 """, (document_hash, owner_id))
+
+                audit_event = {
+                    "event_id": str(uuid4()),
+                    "document_hash": document_hash,
+                    "actor_user_id": owner_id,
+                    "action": "document.uploaded",
+                    "details_json": json.dumps(
+                        {
+                            "filename": metadata["filename"],
+                            "file_type": metadata["file_type"],
+                            "chunk_count": len(chunks),
+                        },
+                        ensure_ascii=False,
+                        sort_keys=True,
+                    ),
+                    "created_at": datetime.now(timezone.utc).isoformat(),
+                }
+
+                connection.execute("""
+                    INSERT INTO document_audit_logs (
+                        event_id,
+                        document_hash,
+                        actor_user_id,
+                        action,
+                        details_json,
+                        created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                """, (
+                    audit_event["event_id"],
+                    audit_event["document_hash"],
+                    audit_event["actor_user_id"],
+                    audit_event["action"],
+                    audit_event["details_json"],
+                    audit_event["created_at"],
+                ))
 
         return {
             "document_hash": document_hash,

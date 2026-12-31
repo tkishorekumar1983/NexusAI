@@ -6,10 +6,7 @@ from app.core.config import UPLOADS_DIR
 from app.ingestion.document_loader import DocumentLoader, document_loader
 from app.rag.chunker import DocumentChunker, document_chunker
 from app.rag.document_file_store import DocumentFileStore
-from app.rag.sqlite_document_store import (
-    SQLiteDocumentStore,
-    sqlite_document_store,
-)
+from app.rag.store import document_store as sqlite_document_store
 
 
 class DocumentIngestionService:
