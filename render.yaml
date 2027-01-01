@@ -1,0 +1,50 @@
+
+services:
+  - type: web
+    name: nexusai-backend
+    runtime: docker
+    plan: starter
+    region: singapore
+    branch: develop
+    rootDir: backend
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /health
+    autoDeployTrigger: commit
+
+    disk:
+      name: nexusai-data
+      mountPath: /var/data
+      sizeGB: 1
+
+    envVars:
+      - key: APP_NAME
+        value: Enterprise AI Knowledge & Agent Platform
+      - key: DATABASE_BACKEND
+        value: postgres
+      - key: DATABASE_URL
+        sync: false
+      - key: DATABASE_PATH
+        value: /var/data/enterprise_ai.db
+      - key: UPLOADS_DIR
+        value: /var/data/uploads
+      - key: JWT_SECRET_KEY
+        generateValue: true
+      - key: JWT_ALGORITHM
+        value: HS256
+      - key: ACCESS_TOKEN_EXPIRE_MINUTES
+        value: "30"
+      - key: WEB_COOKIE_SECURE
+        value: "true"
+      - key: CORS_ORIGINS
+        sync: false
+      - key: NEXUSAI_DEFAULT_PROVIDER
+        value: gemini
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: NEXUSAI_GEMINI_DEFAULT_MODEL
+        value: gemini-2.5-flash
+      - key: NEXUSAI_OPENAI_DEFAULT_MODEL
+        value: gpt-4.1-mini
