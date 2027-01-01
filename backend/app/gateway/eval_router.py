@@ -1,10 +1,10 @@
-﻿from uuid import uuid4
+from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, status
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.gateway.providers import PROVIDERS
-from app.gateway.store import sqlite_gateway_store
+from app.gateway.store import gateway_store
 
 
 router = APIRouter(
@@ -40,7 +40,7 @@ async def create_evaluation_team(
     team_name = f"eval-team-{uuid4().hex}"
 
     try:
-        created = sqlite_gateway_store.create_team(
+        created = gateway_store.create_team(
             name=team_name,
             rpm=request.rpm,
             budget_inr=request.budget_inr,

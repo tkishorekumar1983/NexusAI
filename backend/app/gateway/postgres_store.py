@@ -24,6 +24,9 @@ class PostgresGatewayStore:
         if not self.database_url:
             raise RuntimeError("DATABASE_URL is required for PostgreSQL gateway storage.")
 
+        # Ensure gateway tables exist before the store is used.
+        self.initialize()
+
     @contextmanager
     def _connect(self) -> Iterator[psycopg.Connection]:
         with psycopg.connect(self.database_url, connect_timeout=10, row_factory=dict_row) as conn:
