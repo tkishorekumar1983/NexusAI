@@ -79,14 +79,48 @@ def get_default_model(provider_name: str) -> str:
     raise ValueError(f"Unsupported provider: {provider_name}")
 
 
+def get_enabled_providers() -> list[str]:
+    """
+    Return providers permitted in this deployment.
+
+    When NEXUSAI_ENABLED_PROVIDERS is unset, preserve all
+    registered providers for local development.
+    """
+    configured = os.getenv("NEXUSAI_ENABLED_PROVIDERS", "").strip()
+
+    if not configured:
+        return [
+            name for name in PROVIDER_ORDER
+            if name in PROVIDERS
+        ]
+
+    enabled = [
+        name.strip().lower()
+        for name in configured.split(",")
+        if name.strip()
+    ]
+
+    invalid = [name for name in enabled if name not in PROVIDERS]
+
+    if invalid:
+        raise HTTPException(
+            status_code=503,
+            detail="Invalid provider configuration.",
+        )
+
+    return list(dict.fromkeys(enabled))
+
+
 def resolve_provider(model: str) -> tuple[str, str]:
+    enabled_providers = get_enabled_providers()
+
     if model.strip().lower() == "auto":
         provider_name = os.getenv(
             "NEXUSAI_DEFAULT_PROVIDER",
             "ollama",
         ).strip().lower()
 
-        if provider_name not in PROVIDERS:
+        if provider_name not in enabled_providers:
             raise HTTPException(
                 status_code=503,
                 detail="Configured default provider is unavailable.",
@@ -114,6 +148,12 @@ def resolve_provider(model: str) -> tuple[str, str]:
             detail=f"Unsupported provider: {provider_name}",
         )
 
+    if provider_name not in enabled_providers:
+        raise HTTPException(
+            status_code=503,
+            detail="The requested provider is disabled in this deployment.",
+        )
+
     if not selected_model:
         raise HTTPException(
             status_code=400,
@@ -129,10 +169,21 @@ def build_provider_candidates(
 ) -> list[tuple[str, str]]:
     """Build an ordered primary and fallback provider list."""
 
+    enabled_providers = get_enabled_providers()
+
+    if primary_provider not in enabled_providers:
+        raise HTTPException(
+            status_code=503,
+            detail="The requested provider is disabled in this deployment.",
+        )
+
     candidates = [(primary_provider, primary_model)]
 
     for provider_name in PROVIDER_ORDER:
-        if provider_name == primary_provider:
+        if (
+            provider_name == primary_provider
+            or provider_name not in enabled_providers
+        ):
             continue
 
         candidates.append(
@@ -143,7 +194,6 @@ def build_provider_candidates(
         )
 
     return candidates
-
 
 def estimate_request_tokens(
     messages: list[dict],
