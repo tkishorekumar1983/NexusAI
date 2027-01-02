@@ -3,7 +3,7 @@ services:
   - type: web
     name: nexusai-backend
     runtime: docker
-    plan: starter
+    plan: free
     region: singapore
     branch: develop
     rootDir: backend
@@ -12,10 +12,6 @@ services:
     healthCheckPath: /health
     autoDeployTrigger: commit
 
-    disk:
-      name: nexusai-data
-      mountPath: /var/data
-      sizeGB: 1
 
     envVars:
       - key: APP_NAME
@@ -25,9 +21,9 @@ services:
       - key: DATABASE_URL
         sync: false
       - key: DATABASE_PATH
-        value: /var/data/enterprise_ai.db
+        value: /tmp/nexusai/enterprise_ai.db
       - key: UPLOADS_DIR
-        value: /var/data/uploads
+        value: /tmp/nexusai/uploads
       - key: JWT_SECRET_KEY
         generateValue: true
       - key: JWT_ALGORITHM
